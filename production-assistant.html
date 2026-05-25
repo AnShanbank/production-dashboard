@@ -7,7 +7,7 @@
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
 <style>
-:root {
+:root,[data-theme="dark"] {
   --bg:#0A0E1A; --surface:#111827; --surface-hover:#1A2235;
   --border:rgba(255,255,255,0.06); --border-light:rgba(255,255,255,0.1);
   --text:#E5E7EB; --text-dim:#9CA3AF; --text-muted:#6B7280;
@@ -21,11 +21,23 @@
   --font:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
   --font-mono:"SF Mono","JetBrains Mono","Consolas",monospace;
 }
+[data-theme="light"] {
+  --bg:#F8FAFC; --surface:#FFFFFF; --surface-hover:#F1F5F9;
+  --border:rgba(0,0,0,0.06); --border-light:rgba(0,0,0,0.12);
+  --text:#1E293B; --text-dim:#64748B; --text-muted:#94A3B8;
+  --primary:#4F6EF7; --primary-bg:rgba(79,110,247,0.08);
+  --danger:#DC2626; --danger-bg:rgba(220,38,38,0.08);
+  --warning:#D97706; --warning-bg:rgba(217,119,6,0.08);
+  --success:#059669; --success-bg:rgba(5,150,105,0.08);
+  --purple:#7C3AED; --purple-bg:rgba(124,58,237,0.08);
+}
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
 body{background:var(--bg);color:var(--text);font-family:var(--font);line-height:1.5}
 ::-webkit-scrollbar{width:6px}
 ::-webkit-scrollbar-track{background:transparent}
-::-webkit-scrollbar-thumb{background:rgba(255,255,255,0.1);border-radius:3px}
+::-webkit-scrollbar-thumb{background:var(--border-light);border-radius:3px}
+[data-theme="dark"] ::-webkit-scrollbar-thumb{background:rgba(255,255,255,0.1)}
+[data-theme="light"] ::-webkit-scrollbar-thumb{background:rgba(0,0,0,0.12)}
 .app{display:flex;min-height:100vh}
 .sidebar{width:200px;background:var(--surface);border-right:1px solid var(--border);padding:20px 0;flex-shrink:0;position:fixed;top:0;left:0;bottom:0;z-index:10}
 .sidebar-logo{padding:0 20px 20px;font-size:16px;font-weight:700;color:var(--primary);border-bottom:1px solid var(--border);margin-bottom:12px}
@@ -75,7 +87,7 @@ body{background:var(--bg);color:var(--text);font-family:var(--font);line-height:
 table{width:100%;border-collapse:collapse;font-size:12px}
 thead th{background:var(--surface-hover);color:var(--text-dim);font-weight:500;padding:8px 12px;text-align:left;position:sticky;top:0;white-space:nowrap;font-size:11px}
 tbody td{padding:7px 12px;border-top:1px solid var(--border);font-family:var(--font-mono);font-size:11px;white-space:nowrap}
-tr:hover td{background:rgba(255,255,255,0.02)}
+tr:hover td{background:var(--surface-hover)}
 td.danger{color:var(--danger)}
 td.warning{color:var(--warning)}
 td.success{color:var(--success)}
@@ -172,6 +184,7 @@ td.success{color:var(--success)}
   <div class="topbar-left">生产中心运营看板 <span class="topbar-badge" id="dateBadge">数据: 2026-05</span></div>
   <div class="topbar-right">
     <span style="font-size:11px;color:var(--text-dim)" id="fileStatus">已加载 2 个数据文件</span>
+    <button class="btn btn-sm" id="themeToggle" onclick="toggleTheme()" title="切换主题">&#x1F31E;</button>
     <button class="btn btn-sm" onclick="refreshData()">&#x21BB; 刷新</button>
     <button class="btn btn-primary btn-sm" onclick="document.querySelector('[data-view=import]').click()">&#x1F4C1; 导入</button>
   </div>
@@ -184,6 +197,26 @@ td.success{color:var(--success)}
 <input type="file" id="fileInput2" accept=".xlsx,.xls" style="display:none" onchange="handleFile2(event)">
 
 <script>
+// ============================================================
+// THEME TOGGLE
+// ============================================================
+(function(){
+  const saved=localStorage.getItem('theme')||'dark';
+  document.documentElement.setAttribute('data-theme',saved);
+  updateToggleIcon(saved);
+})();
+function toggleTheme(){
+  const el=document.documentElement;
+  const cur=el.getAttribute('data-theme')==='light'?'dark':'light';
+  el.setAttribute('data-theme',cur);
+  localStorage.setItem('theme',cur);
+  updateToggleIcon(cur);
+}
+function updateToggleIcon(t){
+  const btn=document.getElementById('themeToggle');
+  if(btn)btn.innerHTML=t==='light'?'&#x1F319;':'&#x1F31E;';
+}
+
 // ============================================================
 // DUAL DATA STORES
 // ============================================================
@@ -617,15 +650,60 @@ function renderChain(){
 // --- Production View (生产监控) ---
 function renderProduction(){
   const p=store.prod;
-  let h='<h2 style="margin-bottom:14px;font-size:17px">生产监控 — 工段维度</h2>';
-  h+='<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:8px;margin-bottom:16px">';
-  p.workshops.forEach(w=>{
-    const cls=w.deviation<0?'neg':'pos';
-    const devCls=w.deviation<0?'danger':w.deviation>0?'success':'';
-    h+=`<div style="background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-sm);padding:12px 14px">
-      <h4 style="font-size:13px;margin-bottom:6px">工段${w.id} <span style="font-size:10px;color:var(--text-muted)">${w.category}</span></h4>
-      <div style="font-family:var(--font-mono);font-size:13px;display:flex;justify-content:space-between"><span>计划偏差</span><span class="${devCls}" style="font-weight:600">${fmt(w.deviation)} 吨</span></div>
-    </div>`;
+  let h='<h2 style="margin-bottom:14px;font-size:17px">生产监控 — 工段维度 ('+currentMonth+'月)</h2>';
+  // Sort: worst deviation first
+  const sorted=[...p.workshops].sort((a,b)=>{
+    const ra=a.planned>0?a.deviationRate:0, rb=b.planned>0?b.deviationRate:0;
+    return ra-rb;
+  });
+  h+='<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:10px;margin-bottom:16px">';
+  sorted.forEach(w=>{
+    const dr=w.deviationRate||0;
+    const absDR=Math.abs(dr);
+    // Severity: >=10% critical, >=5% warning, >0 normal, 0 neutral
+    let severity='', badge='';
+    if(w.planned<=0){severity='neutral';badge='无计划';}
+    else if(dr<=-10){severity='critical';badge='严重偏差';}
+    else if(dr<=-5){severity='warn';badge='需关注';}
+    else if(dr<0){severity='minor';badge='略低';}
+    else{severity='good';badge='超额';}
+
+    // Border & background tints
+    let cardStyle='background:var(--surface);border:1px solid var(--border)';
+    let titleColor='var(--text-dim)';
+    if(severity==='critical'){
+      cardStyle='background:var(--danger-bg);border:2px solid var(--danger);border-radius:var(--radius-sm);padding:12px';
+      titleColor='var(--danger)';
+    }else if(severity==='warn'){
+      cardStyle='background:var(--warning-bg);border:2px solid var(--warning);border-radius:var(--radius-sm);padding:12px';
+      titleColor='var(--warning)';
+    }else{
+      cardStyle='background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-sm);padding:12px';
+    }
+
+    const devCls=dr<0?'danger':dr>0?'success':'';
+    const arrow=dr<-1?'▼':dr>1?'▲':'—';
+
+    h+=`<div style="${cardStyle}">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+        <h4 style="font-size:13px;margin:0;color:${titleColor}">工段${w.id} <span style="font-size:10px;color:var(--text-muted);font-weight:400">${w.category}</span></h4>
+        ${w.planned<=0?'<span style="font-size:10px;color:var(--text-muted);background:var(--border);padding:1px 6px;border-radius:3px">'+badge+'</span>':`<span style="font-size:10px;color:${dr<0?'var(--danger)':'var(--success)'};background:${dr<0?'var(--danger-bg)':'var(--success-bg)'};padding:1px 6px;border-radius:3px;font-weight:600">${badge} ${arrow}${fmt(Math.abs(dr))}%</span>`}
+      </div>`;
+    if(w.planned>0){
+      h+=`<div style="font-size:11px;color:var(--text-dim);display:grid;grid-template-columns:1fr 1fr;gap:4px 12px;font-family:var(--font-mono)">
+        <span>计划产量</span><span style="text-align:right">${fmt(w.planned)} 吨</span>
+        <span>实际入库</span><span style="text-align:right">${fmt(w.actual)} 吨</span>
+        <span>偏差量</span><span class="${devCls}" style="text-align:right;font-weight:600">${fmt(w.deviation)} 吨</span>
+        <span>偏差率</span><span class="${devCls}" style="text-align:right;font-weight:600">${fmt(dr)}%</span>
+      </div>`;
+    }else{
+      h+=`<div style="font-size:11px;color:var(--text-muted)">本月无计划产量</div>`;
+    }
+    // Reason if present
+    if(w.reason){
+      h+=`<div style="font-size:10px;color:var(--warning);margin-top:6px;padding-top:6px;border-top:1px solid var(--border);line-height:1.4">${w.reason.length>80?w.reason.substring(0,80)+'...':w.reason}</div>`;
+    }
+    h+='</div>';
   });
   h+='</div>';
 
@@ -999,6 +1077,36 @@ function processProdFile(file){
           }
         }
         if(newWS.length>0)store.prod.workshops=newWS;
+      }
+
+      // ---- 4b. 生产进度表 → enrich workshops with planned/actual/deviation rate ----
+      const jdSheet=wb.SheetNames.find(s=>s==='生产进度表');
+      if(jdSheet){
+        const data=XLSX.utils.sheet_to_json(wb.Sheets[jdSheet],{header:1,defval:null});
+        // Aggregate by workshop: col1=workshopID, col4=plan, col5=actual, col6=deviation
+        const wsMap={};
+        for(let i=1;i<data.length;i++){
+          const row=data[i];
+          if(!row||!row[0])continue;
+          const wid=parseInt(row[0]);
+          if(!wid||isNaN(wid))continue;
+          const name=String(wid);
+          if(!wsMap[name])wsMap[name]={planned:0,actual:0,deviation:0};
+          wsMap[name].planned+=Number(row[4])||0;
+          wsMap[name].actual+=Number(row[5])||0;
+          wsMap[name].deviation+=Number(row[6])||0;
+        }
+        // Merge into store.prod.workshops
+        store.prod.workshops.forEach(w=>{
+          const d=wsMap[w.id];
+          if(d){
+            w.planned=d.planned;
+            w.actual=d.actual;
+            w.deviationRate=d.planned>0?Math.round(d.deviation/d.planned*1000)/10:0;
+          }else{
+            w.planned=0;w.actual=0;w.deviationRate=0;
+          }
+        });
       }
 
       // ---- 5. 月度生产计划 → monthlyPlan ----
