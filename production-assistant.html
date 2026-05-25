@@ -267,17 +267,17 @@ const store = {
       { name:'制造C区', plan:136.93, actual:141.31, sap:139.52 }
     ],
     workshops: [
-      { id:'101',deviation:0.82,category:'制造C区' },
-      { id:'301',deviation:0,category:'制造B区' },
-      { id:'302',deviation:-0.38,category:'制造B区' },
-      { id:'306',deviation:-14.43,category:'制造B区',reason:'产量未达计划，部分产线停工' },
-      { id:'403',deviation:13.66,category:'制造A区' },
-      { id:'501',deviation:-2.38,category:'制造B区',reason:'设备故障导致减产' },
-      { id:'502',deviation:-2.35,category:'制造B区' },
-      { id:'601',deviation:2.43,category:'制造C区' },
-      { id:'602',deviation:0,category:'制造C区' },
-      { id:'701',deviation:1.69,category:'制造A区' },
-      { id:'901',deviation:0,category:'制造A区' }
+      { id:'101',deviation:1.967,planned:120.08,actual:122.047,deviationRate:1.6,category:'制造C区' },
+      { id:'301',deviation:0,planned:0,actual:0,deviationRate:0,category:'制造B区' },
+      { id:'302',deviation:-0.382,planned:5.90,actual:5.52,deviationRate:-6.5,category:'制造B区' },
+      { id:'306',deviation:-14.43,planned:74.22,actual:59.79,deviationRate:-19.4,category:'制造B区',reason:'产量未达计划，部分产线停工' },
+      { id:'403',deviation:13.66,planned:59.50,actual:73.16,deviationRate:23.0,category:'制造A区' },
+      { id:'501',deviation:-2.38,planned:40.70,actual:38.32,deviationRate:-5.8,category:'制造B区',reason:'设备故障导致减产' },
+      { id:'502',deviation:-2.35,planned:8.40,actual:6.05,deviationRate:-28.0,category:'制造B区' },
+      { id:'601',deviation:2.43,planned:13.35,actual:15.78,deviationRate:18.2,category:'制造C区' },
+      { id:'602',deviation:1.12,planned:2.50,actual:3.62,deviationRate:44.8,category:'制造C区' },
+      { id:'701',deviation:1.69,planned:17.03,actual:18.72,deviationRate:9.9,category:'制造A区' },
+      { id:'901',deviation:-0.52,planned:89.30,actual:88.78,deviationRate:-0.6,category:'制造A区' }
     ],
     inventory: [
       { code:'180系列',stock:230.13,change:-2.42,daily:7.53 },
