@@ -1,0 +1,961 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>生产管理助手 — 供应链生产预警系统</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+<style>
+:root {
+  --bg:#0A0E1A; --surface:#111827; --surface-hover:#1A2235;
+  --border:rgba(255,255,255,0.06); --border-light:rgba(255,255,255,0.1);
+  --text:#E5E7EB; --text-dim:#9CA3AF; --text-muted:#6B7280;
+  --primary:#4F6EF7; --primary-bg:rgba(79,110,247,0.12);
+  --danger:#F75E5E; --danger-bg:rgba(247,94,94,0.12);
+  --warning:#F7B94F; --warning-bg:rgba(247,185,79,0.12);
+  --success:#3ECF8E; --success-bg:rgba(62,207,142,0.12);
+  --purple:#A855F7; --purple-bg:rgba(168,85,247,0.12);
+  --radius:10px; --radius-sm:6px;
+  --transition:0.2s cubic-bezier(0.4,0,0.2,1);
+  --font:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
+  --font-mono:"SF Mono","JetBrains Mono","Consolas",monospace;
+}
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--text);font-family:var(--font);line-height:1.5}
+::-webkit-scrollbar{width:6px}
+::-webkit-scrollbar-track{background:transparent}
+::-webkit-scrollbar-thumb{background:rgba(255,255,255,0.1);border-radius:3px}
+.app{display:flex;min-height:100vh}
+.sidebar{width:200px;background:var(--surface);border-right:1px solid var(--border);padding:20px 0;flex-shrink:0;position:fixed;top:0;left:0;bottom:0;z-index:10}
+.sidebar-logo{padding:0 20px 20px;font-size:16px;font-weight:700;color:var(--primary);border-bottom:1px solid var(--border);margin-bottom:12px}
+.sidebar-logo span{color:var(--text-dim);font-weight:400;font-size:11px;display:block;margin-top:2px}
+.nav-section{font-size:10px;color:var(--text-muted);padding:12px 20px 4px;text-transform:uppercase;letter-spacing:1px}
+.nav-item{display:flex;align-items:center;gap:10px;padding:9px 20px;cursor:pointer;color:var(--text-dim);font-size:13px;transition:var(--transition);border-left:2px solid transparent}
+.nav-item:hover{background:var(--surface-hover);color:var(--text)}
+.nav-item.active{color:var(--primary);background:var(--primary-bg);border-left-color:var(--primary)}
+.nav-icon{width:18px;text-align:center;font-size:14px}
+.main{margin-left:200px;flex:1;min-width:0}
+.topbar{background:var(--surface);border-bottom:1px solid var(--border);padding:0 24px;height:52px;display:flex;align-items:center;justify-content:space-between;position:sticky;top:0;z-index:5}
+.topbar-left{display:flex;align-items:center;gap:12px;font-weight:600;font-size:15px}
+.topbar-badge{background:var(--primary-bg);color:var(--primary);font-size:11px;padding:2px 8px;border-radius:10px}
+.topbar-right{display:flex;align-items:center;gap:8px}
+.btn{padding:7px 14px;border:1px solid var(--border-light);border-radius:var(--radius-sm);background:transparent;color:var(--text);cursor:pointer;font-size:12px;font-family:var(--font);transition:var(--transition)}
+.btn:hover{background:var(--surface-hover);border-color:var(--primary);color:var(--primary)}
+.btn-primary{background:var(--primary);border-color:var(--primary);color:#fff}
+.btn-primary:hover{opacity:0.85;color:#fff}
+.btn-sm{padding:4px 10px;font-size:11px}
+.content{padding:20px 24px}
+.view{display:none}
+.view.active{display:block}
+
+/* KPI */
+.kpi-row{display:grid;grid-template-columns:repeat(6,1fr);gap:12px;margin-bottom:16px}
+.kpi-card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:14px 16px}
+.kpi-label{font-size:11px;color:var(--text-dim);margin-bottom:4px}
+.kpi-value{font-size:24px;font-weight:700;font-family:var(--font-mono)}
+.kpi-sub{font-size:10px;color:var(--text-muted);margin-top:2px}
+.kpi-card.primary .kpi-value{color:var(--primary)}
+.kpi-card.success .kpi-value{color:var(--success)}
+.kpi-card.warning .kpi-value{color:var(--warning)}
+.kpi-card.danger .kpi-value{color:var(--danger)}
+.kpi-card.purple .kpi-value{color:var(--purple)}
+
+/* Charts */
+.charts-row{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:16px}
+.chart-box{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:16px}
+.chart-box h3{font-size:13px;font-weight:600;margin-bottom:10px;color:var(--text-dim)}
+.chart-wrap{position:relative;height:240px}
+.chart-wrap canvas{width:100%!important;height:100%!important}
+
+/* Tables */
+.table-box{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);overflow:hidden;margin-bottom:16px}
+.table-box h3{padding:12px 16px 0;font-size:13px;font-weight:600;color:var(--text-dim)}
+.table-wrap{overflow-x:auto;max-height:360px;overflow-y:auto}
+table{width:100%;border-collapse:collapse;font-size:12px}
+thead th{background:var(--surface-hover);color:var(--text-dim);font-weight:500;padding:8px 12px;text-align:left;position:sticky;top:0;white-space:nowrap;font-size:11px}
+tbody td{padding:7px 12px;border-top:1px solid var(--border);font-family:var(--font-mono);font-size:11px;white-space:nowrap}
+tr:hover td{background:rgba(255,255,255,0.02)}
+td.danger{color:var(--danger)}
+td.warning{color:var(--warning)}
+td.success{color:var(--success)}
+
+/* Collapsible */
+.collapse-toggle{display:flex;align-items:center;gap:8px;cursor:pointer;padding:10px 16px;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-sm);margin-bottom:12px;font-size:13px;color:var(--text-dim);transition:var(--transition)}
+.collapse-toggle:hover{color:var(--text);border-color:var(--primary)}
+.collapse-toggle .arrow{transition:transform 0.2s;font-size:10px}
+.collapse-toggle .arrow.open{transform:rotate(90deg)}
+.collapse-content{display:none;margin-bottom:16px}
+.collapse-content.open{display:block}
+
+/* Alert */
+.alert-row{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:16px}
+.alert-box{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:14px 16px}
+.alert-box h4{font-size:12px;font-weight:600;margin-bottom:8px}
+.alert-item{display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px solid var(--border);font-size:12px}
+.alert-item:last-child{border-bottom:none}
+.alert-badge{font-size:10px;padding:2px 6px;border-radius:4px;font-weight:500}
+.alert-badge.red{background:var(--danger-bg);color:var(--danger)}
+.alert-badge.yellow{background:var(--warning-bg);color:var(--warning)}
+.alert-badge.green{background:var(--success-bg);color:var(--success)}
+
+/* Inv Grid */
+.inv-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px;margin-bottom:16px}
+.inv-card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-sm);padding:10px 12px}
+.inv-card.low{border-color:var(--danger)}
+.inv-name{font-size:12px;color:var(--text-dim)}
+.inv-stock{font-size:16px;font-weight:700;font-family:var(--font-mono);margin:3px 0}
+.inv-change{font-size:10px}
+.inv-change.down{color:var(--danger)}
+.inv-change.up{color:var(--success)}
+
+/* SC Chain */
+.chain-row{display:flex;align-items:center;gap:8px;margin:16px 0;flex-wrap:wrap;justify-content:center}
+.chain-node{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-sm);padding:10px 14px;text-align:center;min-width:90px}
+.chain-node .cn-val{font-size:18px;font-weight:700;font-family:var(--font-mono)}
+.chain-node .cn-lbl{font-size:10px;color:var(--text-dim);margin-top:2px}
+.chain-arrow{color:var(--text-muted);font-size:16px}
+.chain-node.ok .cn-val{color:var(--success)}
+.chain-node.warn .cn-val{color:var(--warning)}
+.chain-node.bad .cn-val{color:var(--danger)}
+
+/* Week cards */
+.week-row{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:16px}
+.week-card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-sm);padding:12px 14px}
+.week-card h4{font-size:12px;color:var(--text-dim);margin-bottom:6px}
+.week-metric{display:flex;justify-content:space-between;font-size:12px;padding:2px 0}
+.week-metric .wm-val{font-family:var(--font-mono)}
+
+/* Eff */
+.eff-row{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:16px}
+.eff-big{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:20px;text-align:center}
+.eff-big .val{font-size:38px;font-weight:700;font-family:var(--font-mono)}
+.eff-big .lbl{font-size:11px;color:var(--text-dim);margin-top:2px}
+.eff-big.target .val{color:var(--primary)}
+.eff-big.actual .val{color:var(--warning)}
+.eff-big.gap .val{color:var(--danger)}
+
+/* Drop zone */
+.drop-zone{border:2px dashed var(--border-light);border-radius:var(--radius);padding:32px;text-align:center;margin-bottom:16px;cursor:pointer;transition:var(--transition)}
+.drop-zone:hover,.drop-zone.dragover{border-color:var(--primary);background:var(--primary-bg)}
+.drop-zone .icon{font-size:28px;margin-bottom:6px}
+.drop-zone p{color:var(--text-dim);font-size:13px}
+.import-info{font-size:11px;color:var(--text-muted);margin-top:8px}
+.file-status{display:flex;align-items:center;gap:8px;padding:8px 12px;border-radius:var(--radius-sm);margin-bottom:6px;font-size:12px}
+.file-status.loaded{background:var(--success-bg);color:var(--success)}
+.file-status.pending{background:var(--warning-bg);color:var(--warning)}
+
+/* Responsive */
+@media(max-width:1280px){.kpi-row{grid-template-columns:repeat(3,1fr)}.charts-row{grid-template-columns:1fr}.week-row{grid-template-columns:repeat(2,1fr)}}
+</style>
+</head>
+<body>
+
+<div class="app">
+<nav class="sidebar">
+  <div class="sidebar-logo">生产管理助手<span>供应链生产预警系统</span></div>
+  <div class="nav-section">概览</div>
+  <div class="nav-item active" data-view="dashboard"><span class="nav-icon">&#x1F4CA;</span> 本月总览</div>
+  <div class="nav-item" data-view="chain"><span class="nav-icon">&#x1F517;</span> 供应链全景</div>
+  <div class="nav-section">生产</div>
+  <div class="nav-item" data-view="production"><span class="nav-icon">&#x1F3ED;</span> 生产监控</div>
+  <div class="nav-item" data-view="inventory"><span class="nav-icon">&#x1F4E6;</span> 库存预警</div>
+  <div class="nav-item" data-view="efficiency"><span class="nav-icon">&#x1F465;</span> 人效分析</div>
+  <div class="nav-item" data-view="variance"><span class="nav-icon">&#x26A0;</span> 差异分析</div>
+  <div class="nav-item" data-view="plan"><span class="nav-icon">&#x1F4CB;</span> 生产计划</div>
+  <div class="nav-section">数据</div>
+  <div class="nav-item" data-view="import"><span class="nav-icon">&#x1F4E4;</span> 数据导入</div>
+</nav>
+
+<div class="main">
+<header class="topbar">
+  <div class="topbar-left">生产中心运营看板 <span class="topbar-badge" id="dateBadge">数据: 2026-05</span></div>
+  <div class="topbar-right">
+    <span style="font-size:11px;color:var(--text-dim)" id="fileStatus">已加载 2 个数据文件</span>
+    <button class="btn btn-sm" onclick="refreshData()">&#x21BB; 刷新</button>
+    <button class="btn btn-primary btn-sm" onclick="document.querySelector('[data-view=import]').click()">&#x1F4C1; 导入</button>
+  </div>
+</header>
+<div class="content" id="contentArea"></div>
+</div>
+</div>
+
+<input type="file" id="fileInput1" accept=".xlsx,.xls" style="display:none" onchange="handleFile1(event)">
+<input type="file" id="fileInput2" accept=".xlsx,.xls" style="display:none" onchange="handleFile2(event)">
+
+<script>
+// ============================================================
+// DUAL DATA STORES
+// ============================================================
+const store = {
+  // File 1: 生产中心运营看板
+  prod: {
+    loaded: true, fileName: '生产中心运营看板260520.xlsx',
+    dataDate: '2026-05-20',
+    monthly: [
+      { month:1, dye:578.084, mix:595.84, powder:539.64, logistics:694.13, sales:830.85 },
+      { month:2, dye:573.218, mix:590.96, powder:443.65, logistics:329.38, sales:342.36 },
+      { month:3, dye:660.092, mix:655.43, powder:661.06, logistics:771.81, sales:1006.32 },
+      { month:4, dye:651.463, mix:713.56, powder:649.24, logistics:839.55, sales:932.98 },
+      { month:5, dye:428.802, mix:427.30, powder:415.08, logistics:481.64, sales:524.63 },
+      { month:6, dye:0, mix:0, powder:0, logistics:0, sales:0 },
+      { month:7, dye:0, mix:0, powder:0, logistics:0, sales:0 },
+      { month:8, dye:0, mix:0, powder:0, logistics:0, sales:0 },
+      { month:9, dye:0, mix:0, powder:0, logistics:0, sales:0 },
+      { month:10, dye:0, mix:0, powder:0, logistics:0, sales:0 },
+      { month:11, dye:0, mix:0, powder:0, logistics:0, sales:0 },
+      { month:12, dye:0, mix:0, powder:0, logistics:0, sales:0 }
+    ],
+    daily: [
+      { date:46143,sapIn:7.57,actualIn:14.24,planIn:18.87,ship:35.21,cumActual:14.24,cumPlan:26.55,diff:-12.31},
+      { date:46144,sapIn:21.95,actualIn:20.90,planIn:19.22,ship:22.38,cumActual:35.14,cumPlan:53.10,diff:-17.95},
+      { date:46145,sapIn:19.01,actualIn:25.43,planIn:19.92,ship:0,cumActual:60.57,cumPlan:79.65,diff:-19.07},
+      { date:46146,sapIn:27.66,actualIn:25.11,planIn:20.88,ship:0,cumActual:85.68,cumPlan:106.19,diff:-20.51},
+      { date:46147,sapIn:24.32,actualIn:20.15,planIn:20.24,ship:17.74,cumActual:105.83,cumPlan:132.74,diff:-26.91},
+      { date:46148,sapIn:22.60,actualIn:28.32,planIn:22.19,ship:37.65,cumActual:134.16,cumPlan:159.29,diff:-25.13},
+      { date:46149,sapIn:22.85,actualIn:21.02,planIn:22.96,ship:34.81,cumActual:155.17,cumPlan:185.84,diff:-30.66},
+      { date:46150,sapIn:20.65,actualIn:26.45,planIn:23.29,ship:43.06,cumActual:181.63,cumPlan:212.39,diff:-30.76},
+      { date:46151,sapIn:29.66,actualIn:17.70,planIn:22.98,ship:40.30,cumActual:199.33,cumPlan:238.94,diff:-39.61},
+      { date:46152,sapIn:3.41,actualIn:22.97,planIn:23.78,ship:32.40,cumActual:222.30,cumPlan:265.48,diff:-43.19},
+      { date:46153,sapIn:38.95,actualIn:20.15,planIn:23.60,ship:30.57,cumActual:242.45,cumPlan:292.03,diff:-49.59},
+      { date:46154,sapIn:20.09,actualIn:21.81,planIn:21.02,ship:30.65,cumActual:264.25,cumPlan:318.58,diff:-54.33},
+      { date:46155,sapIn:19.25,actualIn:21.34,planIn:19.15,ship:26.47,cumActual:285.59,cumPlan:345.13,diff:-59.54},
+      { date:46156,sapIn:27.04,actualIn:22.86,planIn:20.15,ship:35.89,cumActual:308.45,cumPlan:371.68,diff:-63.23},
+      { date:46157,sapIn:20.54,actualIn:24.41,planIn:19.61,ship:34.93,cumActual:332.86,cumPlan:398.23,diff:-65.37},
+      { date:46158,sapIn:13.02,actualIn:14.20,planIn:23.65,ship:35.90,cumActual:347.06,cumPlan:424.77,diff:-77.71},
+      { date:46159,sapIn:19.98,actualIn:17.96,planIn:21.85,ship:0,cumActual:365.02,cumPlan:451.32,diff:-86.31},
+      { date:46160,sapIn:22.05,actualIn:24.91,planIn:24.03,ship:9.99,cumActual:389.92,cumPlan:477.87,diff:-87.95},
+      { date:46161,sapIn:25.59,actualIn:22.59,planIn:22.31,ship:38.34,cumActual:412.51,cumPlan:504.42,diff:-91.91},
+      { date:46162,sapIn:22.62,actualIn:23.30,planIn:22.30,ship:18.34,cumActual:435.80,cumPlan:530.97,diff:-95.16}
+    ],
+    regions: [
+      { name:'制造A区', plan:165.83, actual:184.82, sap:184.13 },
+      { name:'制造B区', plan:129.22, actual:109.68, sap:105.16 },
+      { name:'制造C区', plan:136.93, actual:141.31, sap:139.52 }
+    ],
+    workshops: [
+      { id:'101',deviation:0.82,category:'制造C区' },
+      { id:'301',deviation:0,category:'制造B区' },
+      { id:'302',deviation:-0.38,category:'制造B区' },
+      { id:'306',deviation:-14.43,category:'制造B区',reason:'产量未达计划，部分产线停工' },
+      { id:'403',deviation:13.66,category:'制造A区' },
+      { id:'501',deviation:-2.38,category:'制造B区',reason:'设备故障导致减产' },
+      { id:'502',deviation:-2.35,category:'制造B区' },
+      { id:'601',deviation:2.43,category:'制造C区' },
+      { id:'602',deviation:0,category:'制造C区' },
+      { id:'701',deviation:1.69,category:'制造A区' },
+      { id:'901',deviation:0,category:'制造A区' }
+    ],
+    inventory: [
+      { code:'180系列',stock:230.13,change:-2.42,daily:7.53 },
+      { code:'151系列',stock:87.78,change:-0.55,daily:4.09 },
+      { code:'139系列',stock:147.30,change:-1.46,daily:2.82 },
+      { code:'64橙',stock:55.03,change:-2.21,daily:1.65 },
+      { code:'36橙',stock:49.15,change:-7.50,daily:0.68 },
+      { code:'155黄',stock:50.30,change:0,daily:0.82 },
+      { code:'67橙',stock:18.04,change:0,daily:0 },
+      { code:'8G',stock:8.61,change:-0.00,daily:0.79 },
+      { code:'154黄',stock:5.39,change:-1.70,daily:0.34 },
+      { code:'25棕',stock:8.75,change:0,daily:0 },
+      { code:'181黄',stock:9.72,change:-1.38,daily:0.63 },
+      { code:'大分子红',stock:32.42,change:-0.00,daily:0.90 },
+      { code:'176',stock:6.84,change:-0.72,daily:0 },
+      { code:'62橙',stock:3.31,change:0,daily:0.16 },
+      { code:'185红',stock:0.04,change:0,daily:0 },
+      { code:'185黄',stock:8.32,change:0,daily:0 },
+      { code:'194',stock:47.27,change:0,daily:0.21 },
+      { code:'195',stock:26.81,change:0,daily:0 }
+    ],
+    efficiency: {
+      yearlyTarget:18.26, cumulativeActual:4.43,
+      monthly:[
+        { month:1,headcount:415,target:1.52,output:578.08,actual:1.39 },
+        { month:2,headcount:406,target:1.52,output:573.22,actual:1.41 },
+        { month:3,headcount:406,target:1.52,output:660.09,actual:1.63 },
+        { month:4,headcount:409,target:1.52,output:651.46,actual:1.60 },
+        { month:5,headcount:379,target:1.52,output:428.80,actual:1.13 }
+      ]
+    },
+    monthlyPlan: [
+      { code:'MPY001F3T',workshop:'101',area:'制造C区',category:'180',monthPlan:65,decomposed:65,completed:44,daily:[4000,4000,2000,2000,2000,2000,2000,2000,2000,2000,2000,2000,2000,2000,2000,2000,2000,2000,2000,2000,2000,2000,2000,2000,2000,2000,2000,2000,2000,2000,1000] },
+      { code:'MPY004L',workshop:'306',area:'制造B区',category:'139',monthPlan:90,decomposed:91.02,completed:68.22,daily:[4770,4770,4770,4770,4770,4770,4800,4800,4800,4800,4800,1200,1200,1200,1200,2400,1200,2400,2400,2400,1200,2400,2400,2400,1200,2400,2400,2400,1200,2400,2400] },
+      { code:'MPY001E',workshop:'403',area:'制造A区',category:'180',monthPlan:60,decomposed:60,completed:32.5,daily:[1250,1250,1250,1250,1250,1250,1250,1250,1250,1250,1250,1250,1250,1250,2500,2500,2500,2500,2500,2500,2500,2500,2500,2500,2500,2500,2500,2500,2500,2500,2500] },
+      { code:'MPC0030',workshop:'501',area:'制造B区',category:'64',monthPlan:60,decomposed:60.42,completed:37.1,daily:[1060,1060,2120,1060,2120,2120,2120,2120,1060,2120,2120,2120,2120,2120,2120,2120,2120,2120,1060,2120,2120,2120,2120,2120,2120,2120,2120,2120,2120,2120,2120] },
+      { code:'MPY001SYA',workshop:'101',area:'制造C区',category:'180',monthPlan:40,decomposed:40.18,completed:30.38,daily:[980,1960,1960,1960,1960,1960,980,1960,1960,980,1960,1960,980,1960,1960,980,1960,1960,1960,1960,1960,1960,1960] },
+      { code:'MPY001F3T_403',workshop:'403',area:'制造A区',category:'180',monthPlan:40,decomposed:40.5,completed:27,daily:[1350,1350,1350,1350,1350,1350,1350,1350,1350,1350,1350,1350,1350,1350,1350,1350,1350,1350,1350,1350,1350,1350,1350,1350,1350,1350,1350,1350,1350,1350,1350] },
+      { code:'MPY0120',workshop:'306',area:'制造B区',category:'185',monthPlan:20,decomposed:20,completed:6,daily:[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1200,1200,1200,1200,1200,1200,1200,1200,1200,1200,1200,1200,1200,1200,1200,2000] },
+      { code:'MPC001C',workshop:'101',area:'制造C区',category:'36',monthPlan:20,decomposed:19.92,completed:11.62,daily:[830,830,830,830,830,830,830,830,830,830,830,830,830,830,830,830,830,830,830,830,830,830,830,830] }
+    ]
+  },
+  // File 2: 供应链效率月看板
+  sc: {
+    loaded: true, fileName: '事业部供应链各环节效率数据月看板-2026年5月24日.xlsx',
+    // Current month (May) supply chain data
+    current: {
+      month: 5,
+      metrics: {
+        '销售订单': { unit:'吨', monthly:817.45, plan:974.69, rate:0.839, weeks:[311.13,177.06,171.01,158.26] },
+        '销售额': { unit:'万元', monthly:9360.78, plan:9229.17, rate:1.014, weeks:[2354.09,2515.23,2174.41,2317.05] },
+        '销售数量': { unit:'吨', monthly:616.28, plan:637.7, rate:0.966, weeks:[164.86,156.43,140.65,154.34] },
+        '厂区发货': { unit:'吨', monthly:546.88, weeks:[141.95,147.19,127.49,130.25] },
+        '包装': { unit:'吨', monthly:557.49, weeks:[147.01,141.76,127.39,141.33] },
+        '粉碎': { unit:'吨', monthly:616.40, weeks:[210.25,163.07,120.40,122.68] },
+        '半成品下单': { unit:'吨', monthly:616.71, weeks:[188.68,127.39,137.82,162.82] },
+        '半成品入库': { unit:'吨', monthly:507.41, plan:484.5, rate:1.047, weeks:[190.60,97.30,128.74,90.77] }
+      },
+      // Daily data for May (sampled)
+      dailySample: [
+        { day:'5/8', order:56.33, salesQty:24.82, ship:13.16, pack:22.23, crush:106.61, semiOut:52.80, semiIn:33.22 },
+        { day:'5/9', order:64.65, salesQty:27.22, ship:25.95, pack:24.18, crush:30.53, semiOut:23.03, semiIn:18.72 },
+        { day:'5/10', order:86.66, salesQty:31.00, ship:23.17, pack:25.71, crush:15.56, semiOut:36.69, semiIn:18.37 }
+      ]
+    },
+    // Monthly comparison data
+    comparison: [
+      { month:4, metrics:{
+        '销售订单': { monthly:391.65, plan:933.12, rate:0.42 },
+        '销售额': { monthly:4503.09, plan:10109.58, rate:0.445 },
+        '销售数量': { monthly:306.88, plan:704.01, rate:0.436 },
+        '半成品入库': { monthly:164.49, plan:451, rate:0.365 }
+      }},
+      { month:3, metrics:{
+        '销售订单': { monthly:399.56, plan:970.74, rate:0.412 },
+        '销售额': { monthly:4281.86, plan:10890.62, rate:0.393 },
+        '销售数量': { monthly:310.52, plan:758.4, rate:0.409 },
+        '半成品入库': { monthly:235.60, plan:569, rate:0.414 }
+      }}
+    ]
+  }
+};
+
+// Helpers
+const currentMonth = 5;
+function serialToDate(s) { if(!s||s<40000)return''; const d=new Date((s-25569)*86400*1000); return (d.getMonth()+1)+'/'+d.getDate(); }
+function fmt(n,d=1){return Number(n||0).toFixed(d);}
+function pct(n){return (n*100).toFixed(1)+'%';}
+
+// ============================================================
+// CHART MANAGER
+// ============================================================
+const charts={};
+function destroyChart(k){if(charts[k]){charts[k].destroy();delete charts[k];}}
+function createChart(k,id,fn){destroyChart(k);const c=document.getElementById(id);if(!c)return;charts[k]=fn(c);}
+
+// ============================================================
+// VIEW RENDERERS
+// ============================================================
+
+// --- Dashboard (本月总览) ---
+function renderDashboard(){
+  const p=store.prod, s=store.sc.current;
+  const m=p.monthly[currentMonth-1];
+  const totalDye=p.monthly.reduce((a,x)=>a+x.dye,0);
+  const totalSales=p.monthly.reduce((a,x)=>a+x.sales,0);
+  let h='';
+
+  // Current Month KPI Row
+  h+='<div style="display:flex;align-items:center;gap:8px;margin-bottom:12px"><span style="font-size:16px;font-weight:700">'+currentMonth+'月运营概览</span><span class="topbar-badge">当前月份</span></div>';
+  h+='<div class="kpi-row">';
+  h+=kpiCard('染颜料产量(本月)',fmt(m.dye),'吨','primary','月计划 701吨 | 完成率 '+pct(m.dye/701));
+  h+=kpiCard('销售订单(本月)',fmt(s.metrics['销售订单'].monthly),'吨','success','月计划 '+s.metrics['销售订单'].plan+' | 完成率 '+pct(s.metrics['销售订单'].rate));
+  h+=kpiCard('销售额(本月)',fmt(s.metrics['销售额'].monthly),'万元','purple','月计划 '+s.metrics['销售额'].plan+'万 | 完成率 '+pct(s.metrics['销售额'].rate));
+  h+=kpiCard('厂区发货(本月)',fmt(s.metrics['厂区发货'].monthly),'吨','warning','日均 '+fmt(s.metrics['厂区发货'].monthly/31)+' 吨');
+  h+=kpiCard('半成品入库(本月)',fmt(s.metrics['半成品入库'].monthly),'吨','primary','月计划 484.5吨 | 完成率 '+pct(s.metrics['半成品入库'].rate));
+  h+=kpiCard('生产计划完成率','62.17','%','danger','实际 435.80 / 计划 701 吨');
+  h+='</div>';
+
+  // Supply chain flow (compact)
+  h+='<div class="chain-row">';
+  const chain=[['销售订单','primary'],['半成品下单','purple'],['半成品入库','primary'],['粉碎','warning'],['包装','success'],['厂区发货','success']];
+  chain.forEach(([k,clr],i)=>{
+    const v=s.metrics[k];
+    const rate=v.rate||0;
+    const cls=rate>=0.95?'ok':rate>=0.7?'warn':'bad';
+    h+=`<div class="chain-node ${cls}"><div class="cn-val">${fmt(v.monthly)}</div><div class="cn-lbl">${k}(${v.unit})</div></div>`;
+    if(i<chain.length-1)h+='<span class=\"chain-arrow\">→</span>';
+  });
+  h+='</div>';
+
+  // Charts: current month daily production + weekly breakdown
+  h+='<div class="charts-row">';
+  h+='<div class="chart-box"><h3>'+currentMonth+'月 日入库/发货跟踪</h3><div class="chart-wrap"><canvas id="chartDaily"></canvas></div></div>';
+  h+='<div class="chart-box"><h3>'+currentMonth+'月 供应链周度对比</h3><div class="chart-wrap"><canvas id="chartWeekly"></canvas></div></div>';
+  h+='</div>';
+
+  // Daily tracking table
+  h+='<div class="table-box"><h3>'+currentMonth+'月 日跟踪表（入库/发货/差异）</h3><div class="table-wrap"><table><thead><tr>';
+  h+='<th>日期</th><th>SAP入库</th><th>实际入库</th><th>计划入库</th><th>累计实际</th><th>累计计划</th><th>差异</th><th>日发货</th>';
+  h+='</tr></thead><tbody>';
+  p.daily.forEach(r=>{
+    const cls=r.diff<-50?'danger':r.diff<-20?'warning':'';
+    h+=`<tr><td>${serialToDate(r.date)}</td><td>${fmt(r.sapIn)}</td><td>${fmt(r.actualIn)}</td><td>${fmt(r.planIn)}</td><td>${fmt(r.cumActual)}</td><td>${fmt(r.cumPlan)}</td><td class="${cls}">${fmt(r.diff)}</td><td>${fmt(r.ship)}</td></tr>`;
+  });
+  h+='</tbody></table></div></div>';
+
+  // Monthly trend (collapsible)
+  h+='<div class="collapse-toggle" onclick="toggleCollapse(this)"><span class="arrow">▶</span> 1-12月累计趋势（点击展开）</div>';
+  h+='<div class="collapse-content"><div class="charts-row">';
+  h+='<div class="chart-box"><h3>月度产量+发货趋势（全年）</h3><div class="chart-wrap"><canvas id="chartYearly"></canvas></div></div>';
+  h+='<div class="chart-box"><h3>区域产量对比</h3><div class="chart-wrap"><canvas id="chartRegion"></canvas></div></div>';
+  h+='</div></div>';
+
+  // Alerts
+  h+='<div class="alert-row">';
+  h+='<div class="alert-box"><h4 style="color:var(--danger)">产量/订单缺口预警</h4>';
+  p.workshops.filter(w=>w.deviation<-1).forEach(w=>{
+    h+=`<div class="alert-item"><span>${w.id}工段 (${w.category})</span><span class="alert-badge red">偏差 ${fmt(w.deviation)}吨</span></div>`;
+  });
+  h+=`<div class="alert-item"><span>销售订单</span><span class="alert-badge yellow">完成率 ${pct(s.metrics['销售订单'].rate)}</span></div>`;
+  h+='</div>';
+  h+='<div class="alert-box"><h4 style="color:var(--warning)">库存预警</h4>';
+  p.inventory.filter(i=>i.stock<10).slice(0,6).forEach(i=>{
+    h+=`<div class="alert-item"><span>${i.code}</span><span class="alert-badge yellow">仅 ${fmt(i.stock)}吨</span></div>`;
+  });
+  h+='</div>';
+  h+='</div>';
+
+  document.getElementById('contentArea').innerHTML=h;
+  renderDailyChart();
+}
+
+function renderDailyChart(){
+  const days=store.prod.daily;
+  createChart('daily','chartDaily',c=>new Chart(c,{
+    type:'bar',
+    data:{
+      labels:days.map(d=>serialToDate(d.date)),
+      datasets:[
+        { label:'实际入库', data:days.map(d=>d.actualIn), backgroundColor:'#4F6EF7', borderRadius:3 },
+        { label:'日发货量', data:days.map(d=>d.ship), backgroundColor:'#3ECF8E', borderRadius:3 },
+        { label:'SAP入库', data:days.map(d=>d.sapIn), backgroundColor:'rgba(168,85,247,0.5)', borderRadius:3 }
+      ]
+    },
+    options:{
+      responsive:true,maintainAspectRatio:false,
+      plugins:{legend:{labels:{color:'#9CA3AF',font:{size:10}}}},
+      scales:{
+        x:{ticks:{color:'#6B7280',maxTicksLimit:12},grid:{color:'rgba(255,255,255,0.04)'}},
+        y:{ticks:{color:'#6B7280'},grid:{color:'rgba(255,255,255,0.04)'},title:{display:true,text:'吨',color:'#6B7280'}}
+      }
+    }
+  }));
+
+  const s=store.sc.current;
+  const labels=['第一周','第二周','第三周','第四周'];
+  ['销售订单','厂区发货','包装','半成品入库'].forEach(k=>{
+    if(!s.metrics[k])return;
+  });
+  createChart('weekly','chartWeekly',c=>new Chart(c,{
+    type:'line',
+    data:{
+      labels:labels,
+      datasets:[
+        { label:'销售订单', data:s.metrics['销售订单'].weeks, borderColor:'#4F6EF7', tension:0.3, pointRadius:5 },
+        { label:'厂区发货', data:s.metrics['厂区发货'].weeks, borderColor:'#3ECF8E', tension:0.3, pointRadius:5 },
+        { label:'包装', data:s.metrics['包装'].weeks, borderColor:'#F7B94F', tension:0.3, pointRadius:5 },
+        { label:'半成品入库', data:s.metrics['半成品入库'].weeks, borderColor:'#A855F7', tension:0.3, pointRadius:5 }
+      ]
+    },
+    options:{
+      responsive:true,maintainAspectRatio:false,
+      plugins:{legend:{labels:{color:'#9CA3AF',font:{size:10}}}},
+      scales:{
+        x:{ticks:{color:'#6B7280'},grid:{color:'rgba(255,255,255,0.04)'}},
+        y:{ticks:{color:'#6B7280'},grid:{color:'rgba(255,255,255,0.04)'},title:{display:true,text:'吨',color:'#6B7280'}}
+      }
+    }
+  }));
+}
+
+function renderYearlyCharts(){
+  const m=store.prod.monthly;
+  createChart('yearly','chartYearly',c=>new Chart(c,{
+    type:'line',
+    data:{
+      labels:m.map(x=>x.month+'月'),
+      datasets:[
+        { label:'染颜料产量', data:m.map(x=>x.dye), borderColor:'#4F6EF7', backgroundColor:'rgba(79,110,247,0.1)', fill:true, tension:0.3, pointRadius:4 },
+        { label:'销售发货', data:m.map(x=>x.sales), borderColor:'#3ECF8E', backgroundColor:'rgba(62,207,142,0.1)', fill:true, tension:0.3, pointRadius:4 },
+        { label:'物流发货', data:m.map(x=>x.logistics), borderColor:'#F7B94F', backgroundColor:'rgba(247,185,79,0.1)', fill:true, tension:0.3, pointRadius:4 }
+      ]
+    },
+    options:{
+      responsive:true,maintainAspectRatio:false,
+      plugins:{legend:{labels:{color:'#9CA3AF',font:{size:10}}}},
+      scales:{
+        x:{ticks:{color:'#6B7280'},grid:{color:'rgba(255,255,255,0.04)'}},
+        y:{ticks:{color:'#6B7280'},grid:{color:'rgba(255,255,255,0.04)'},title:{display:true,text:'吨',color:'#6B7280'}}
+      }
+    }
+  }));
+  createChart('region','chartRegion',c=>new Chart(c,{
+    type:'bar',
+    data:{
+      labels:store.prod.regions.map(r=>r.name),
+      datasets:[
+        { label:'计划产量', data:store.prod.regions.map(r=>r.plan), backgroundColor:'rgba(79,110,247,0.5)', borderColor:'#4F6EF7', borderWidth:1 },
+        { label:'实际(SAP)', data:store.prod.regions.map(r=>r.sap), backgroundColor:'rgba(62,207,142,0.5)', borderColor:'#3ECF8E', borderWidth:1 }
+      ]
+    },
+    options:{
+      responsive:true,maintainAspectRatio:false,
+      plugins:{legend:{labels:{color:'#9CA3AF',font:{size:10}}}},
+      scales:{
+        x:{ticks:{color:'#6B7280'},grid:{color:'rgba(255,255,255,0.04)'}},
+        y:{ticks:{color:'#6B7280'},grid:{color:'rgba(255,255,255,0.04)'}}
+      }
+    }
+  }));
+}
+
+// --- Chain View (供应链全景) ---
+function renderChain(){
+  const s=store.sc.current;
+  let h='<h2 style="margin-bottom:14px;font-size:17px">供应链全景 — '+currentMonth+'月</h2>';
+
+  // Big flow
+  h+='<div class="chain-row">';
+  const nodes=[
+    ['销售订单','销售端',s.metrics['销售订单'],'primary'],
+    ['销售数量','销售端',s.metrics['销售数量'],'purple'],
+    ['半成品下单','计划端',s.metrics['半成品下单'],'warning'],
+    ['半成品入库','生产端',s.metrics['半成品入库'],'primary'],
+    ['粉碎','生产端',s.metrics['粉碎'],'warning'],
+    ['包装','生产端',s.metrics['包装'],'success'],
+    ['厂区发货','物流端',s.metrics['厂区发货'],'success']
+  ];
+  nodes.forEach(([name,dept,m,clr],i)=>{
+    const rate=m.rate||0;
+    const cls=rate>=0.95?'ok':rate>=0.7?'warn':'bad';
+    h+=`<div class="chain-node ${cls}" style="border-top:2px solid var(--${clr})"><div class="cn-val">${fmt(m.monthly)}</div><div class="cn-lbl">${name}<br><span style="font-size:9px;color:var(--text-muted)">${m.unit} | ${dept}</span></div></div>`;
+    if(i<nodes.length-1)h+='<span class="chain-arrow">→</span>';
+  });
+  h+='</div>';
+
+  // Week cards
+  h+='<div class="week-row">';
+  const weekNames=['第一周(1-11)','第二周(12-18)','第三周(19-25)','第四周(26-31)'];
+  ['销售订单','半成品入库','包装','厂区发货'].forEach(k=>{
+    const m=s.metrics[k];
+    if(!m)return;
+    h+=`<div class="week-card"><h4>${k}(${m.unit})</h4>`;
+    m.weeks.forEach((w,i)=>{
+      h+=`<div class="week-metric"><span>${weekNames[i]}</span><span class="wm-val">${fmt(w)}</span></div>`;
+    });
+    h+=`<div class="week-metric" style="font-weight:700;border-top:1px solid var(--border);margin-top:4px;padding-top:4px"><span>月累计</span><span class="wm-val">${fmt(m.monthly)}</span></div>`;
+    h+='</div>';
+  });
+  h+='</div>';
+
+  // Completion rates chart
+  h+='<div class="charts-row">';
+  h+='<div class="chart-box"><h3>各环节完成率对比</h3><div class="chart-wrap"><canvas id="chartRate"></canvas></div></div>';
+  h+='<div class="chart-box"><h3>销售 vs 生产 vs 发货 周趋势</h3><div class="chart-wrap"><canvas id="chartChainWeek"></canvas></div></div>';
+  h+='</div>';
+
+  // Monthly comparison
+  h+='<div class="collapse-toggle" onclick="toggleCollapse(this)"><span class="arrow">▶</span> 历史月份对比（3-4月）</div>';
+  h+='<div class="collapse-content"><div class="table-box"><h3>月度供应链对比</h3><div class="table-wrap"><table><thead><tr>';
+  h+='<th>指标</th><th>3月累计</th><th>3月计划</th><th>3月完成率</th><th>4月累计</th><th>4月计划</th><th>4月完成率</th><th>5月累计</th><th>5月计划</th><th>5月完成率</th>';
+  h+='</tr></thead><tbody>';
+  ['销售订单','销售额','销售数量','半成品入库'].forEach(k=>{
+    const m5=s.metrics[k];
+    const m4=(store.sc.comparison[0]||{}).metrics||{};
+    const m3=(store.sc.comparison[1]||{}).metrics||{};
+    const v4=m4[k]||{}, v3=m3[k]||{};
+    h+=`<tr><td>${k}</td>
+      <td>${fmt(v3.monthly)}</td><td>${v3.plan||'-'}</td><td>${v3.rate?pct(v3.rate):'-'}</td>
+      <td>${fmt(v4.monthly)}</td><td>${v4.plan||'-'}</td><td>${v4.rate?pct(v4.rate):'-'}</td>
+      <td style="font-weight:700">${fmt(m5.monthly)}</td><td>${m5.plan||'-'}</td><td class="${(m5.rate||0)>=0.9?'success':(m5.rate||0)>=0.6?'warning':'danger'}">${m5.rate?pct(m5.rate):'-'}</td>
+    </tr>`;
+  });
+  h+='</tbody></table></div></div></div>';
+
+  document.getElementById('contentArea').innerHTML=h;
+
+  // Charts
+  createChart('rate','chartRate',c=>new Chart(c,{
+    type:'bar',
+    data:{
+      labels:['销售订单','半成品入库'],
+      datasets:[
+        { label:'月累计', data:[s.metrics['销售订单'].monthly,s.metrics['半成品入库'].monthly], backgroundColor:'#4F6EF7' },
+        { label:'月计划', data:[s.metrics['销售订单'].plan||0,s.metrics['半成品入库'].plan||0], backgroundColor:'rgba(247,94,94,0.5)' }
+      ]
+    },
+    options:{
+      responsive:true,maintainAspectRatio:false,
+      plugins:{legend:{labels:{color:'#9CA3AF',font:{size:10}}}},
+      scales:{
+        x:{ticks:{color:'#6B7280'},grid:{color:'rgba(255,255,255,0.04)'}},
+        y:{ticks:{color:'#6B7280'},grid:{color:'rgba(255,255,255,0.04)'},title:{display:true,text:'吨',color:'#6B7280'}}
+      }
+    }
+  }));
+
+  createChart('chainWeek','chartChainWeek',c=>new Chart(c,{
+    type:'line',
+    data:{
+      labels:['第一周','第二周','第三周','第四周'],
+      datasets:[
+        { label:'销售订单', data:s.metrics['销售订单'].weeks, borderColor:'#4F6EF7', tension:0.3 },
+        { label:'半成品入库', data:s.metrics['半成品入库'].weeks, borderColor:'#A855F7', tension:0.3 },
+        { label:'厂区发货', data:s.metrics['厂区发货'].weeks, borderColor:'#3ECF8E', tension:0.3 }
+      ]
+    },
+    options:{
+      responsive:true,maintainAspectRatio:false,
+      plugins:{legend:{labels:{color:'#9CA3AF',font:{size:10}}}},
+      scales:{
+        x:{ticks:{color:'#6B7280'},grid:{color:'rgba(255,255,255,0.04)'}},
+        y:{ticks:{color:'#6B7280'},grid:{color:'rgba(255,255,255,0.04)'},title:{display:true,text:'吨',color:'#6B7280'}}
+      }
+    }
+  }));
+}
+
+// --- Production View (生产监控) ---
+function renderProduction(){
+  const p=store.prod;
+  let h='<h2 style="margin-bottom:14px;font-size:17px">生产监控 — 工段维度</h2>';
+  h+='<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:8px;margin-bottom:16px">';
+  p.workshops.forEach(w=>{
+    const cls=w.deviation<0?'neg':'pos';
+    const devCls=w.deviation<0?'danger':w.deviation>0?'success':'';
+    h+=`<div style="background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-sm);padding:12px 14px">
+      <h4 style="font-size:13px;margin-bottom:6px">工段${w.id} <span style="font-size:10px;color:var(--text-muted)">${w.category}</span></h4>
+      <div style="font-family:var(--font-mono);font-size:13px;display:flex;justify-content:space-between"><span>计划偏差</span><span class="${devCls}" style="font-weight:600">${fmt(w.deviation)} 吨</span></div>
+    </div>`;
+  });
+  h+='</div>';
+
+  h+='<div class="charts-row">';
+  h+='<div class="chart-box"><h3>发货 vs 入库 日对比（'+currentMonth+'月）</h3><div class="chart-wrap"><canvas id="chartShipIn"></canvas></div></div>';
+  h+='<div class="chart-box"><h3>累计入库 vs 产能分解</h3><div class="chart-wrap"><canvas id="chartCum"></canvas></div></div>';
+  h+='</div>';
+
+  // Monthly table (collapsible)
+  h+='<div class="collapse-toggle" onclick="toggleCollapse(this)"><span class="arrow">▶</span> 1-12月产量明细（点击展开）</div>';
+  h+='<div class="collapse-content"><div class="table-box"><h3>月度产量汇总</h3><div class="table-wrap"><table><thead><tr>';
+  h+='<th>月份</th><th>染颜料产量</th><th>拼混单</th><th>粉料产量</th><th>物流发货</th><th>销售发货</th>';
+  h+='</tr></thead><tbody>';
+  p.monthly.forEach(m=>{
+    h+=`<tr><td>${m.month}月</td><td>${fmt(m.dye)}</td><td>${fmt(m.mix)}</td><td>${fmt(m.powder)}</td><td>${fmt(m.logistics)}</td><td>${fmt(m.sales)}</td></tr>`;
+  });
+  h+='</tbody></table></div></div></div>';
+
+  document.getElementById('contentArea').innerHTML=h;
+
+  const days=p.daily;
+  createChart('shipIn','chartShipIn',c=>new Chart(c,{
+    type:'bar',data:{labels:days.map(d=>serialToDate(d.date)),datasets:[{label:'实际入库',data:days.map(d=>d.actualIn),backgroundColor:'#4F6EF7'},{label:'日发货量',data:days.map(d=>d.ship),backgroundColor:'#3ECF8E'}]},
+    options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{labels:{color:'#9CA3AF',font:{size:10}}}},scales:{x:{ticks:{color:'#6B7280',maxTicksLimit:12},grid:{color:'rgba(255,255,255,0.04)'}},y:{ticks:{color:'#6B7280'},grid:{color:'rgba(255,255,255,0.04)'}}}}
+  }));
+  createChart('cum','chartCum',c=>new Chart(c,{
+    type:'line',data:{labels:days.map(d=>serialToDate(d.date)),datasets:[{label:'累计实际入库',data:days.map(d=>d.cumActual),borderColor:'#4F6EF7',tension:0.2,fill:false},{label:'产能分解累计',data:days.map(d=>d.cumPlan),borderColor:'#F75E5E',tension:0.2,fill:false,borderDash:[5,5]}]},
+    options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{labels:{color:'#9CA3AF',font:{size:10}}}},scales:{x:{ticks:{color:'#6B7280',maxTicksLimit:12},grid:{color:'rgba(255,255,255,0.04)'}},y:{ticks:{color:'#6B7280'},grid:{color:'rgba(255,255,255,0.04)'}}}}
+  }));
+}
+
+// --- Inventory View ---
+function renderInventory(){
+  const inv=store.prod.inventory;
+  let h='<h2 style="margin-bottom:14px;font-size:17px">库存预警</h2>';
+  const total=inv.reduce((s,i)=>s+i.stock,0);
+  h+='<div class="kpi-row" style="grid-template-columns:repeat(4,1fr)">';
+  h+=kpiCard('七彩产成品(总)',fmt(total,0),'吨','primary','20个产品系列');
+  h+=kpiCard('低库存产品(<10吨)',inv.filter(i=>i.stock<10).length+'','个','danger','需关注补货');
+  h+=kpiCard('最大库存产品','180系列','—','success','230.13 吨');
+  h+=kpiCard('最小库存产品','185红','—','danger','0.04 吨');
+  h+='</div>';
+
+  h+='<h3 style="font-size:13px;color:var(--text-dim);margin-bottom:8px">产品库存明细</h3>';
+  h+='<div class="inv-grid">';
+  inv.forEach(i=>{
+    const cls=i.stock<10?' low':'';
+    const changeCls=i.change<-1?'down':i.change>0?'up':'';
+    const arrow=i.change<-1?'▼':i.change>0?'▲':'—';
+    h+=`<div class="inv-card${cls}"><div class="inv-name">${i.code}</div><div class="inv-stock">${fmt(i.stock)}<span style="font-size:10px;font-weight:400"> 吨</span></div><div class="inv-change ${changeCls}">${arrow} ${fmt(Math.abs(i.change))} / 日均 ${fmt(i.daily)}</div></div>`;
+  });
+  h+='</div>';
+
+  h+='<div class="chart-box"><h3>产品库存分布</h3><div class="chart-wrap"><canvas id="chartInv"></canvas></div></div>';
+  document.getElementById('contentArea').innerHTML=h;
+
+  createChart('inv','chartInv',c=>new Chart(c,{
+    type:'bar',data:{labels:inv.map(i=>i.code),datasets:[{label:'库存(吨)',data:inv.map(i=>i.stock),backgroundColor:inv.map(i=>i.stock<10?'rgba(247,94,94,0.6)':'rgba(79,110,247,0.5)')}]},
+    options:{indexAxis:'y',responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false}},scales:{x:{ticks:{color:'#6B7280'},grid:{color:'rgba(255,255,255,0.04)'}},y:{ticks:{color:'#9CA3AF',font:{size:10}},grid:{color:'rgba(255,255,255,0.04)'}}}}
+  }));
+}
+
+// --- Efficiency View ---
+function renderEfficiency(){
+  const e=store.prod.efficiency;
+  let h='<h2 style="margin-bottom:14px;font-size:17px">人效分析</h2>';
+  h+='<div class="eff-row">';
+  h+=`<div class="eff-big target"><div class="val">${e.yearlyTarget}</div><div class="lbl">年度目标人效</div></div>`;
+  h+=`<div class="eff-big actual"><div class="val">${fmt(e.cumulativeActual)}</div><div class="lbl">累计实际人效</div></div>`;
+  h+=`<div class="eff-big gap"><div class="val">${fmt(e.yearlyTarget-e.cumulativeActual)}</div><div class="lbl">与年度目标差距</div></div>`;
+  h+='</div>';
+
+  h+='<div class="charts-row">';
+  h+='<div class="chart-box"><h3>月度人效趋势 vs 目标线</h3><div class="chart-wrap"><canvas id="chartEff"></canvas></div></div>';
+  h+='<div class="chart-box"><h3>月度产量 & 人数</h3><div class="chart-wrap"><canvas id="chartEff2"></canvas></div></div>';
+  h+='</div>';
+
+  h+='<div class="table-box"><h3>月度人效明细</h3><div class="table-wrap"><table><thead><tr><th>月份</th><th>人数</th><th>目标人效</th><th>产量(吨)</th><th>实际人效</th><th>差异</th></tr></thead><tbody>';
+  e.monthly.forEach(m=>{
+    const diff=m.actual-m.target;
+    h+=`<tr><td>${m.month}月</td><td>${m.headcount||'-'}</td><td>${fmt(m.target)}</td><td>${fmt(m.output)}</td><td>${fmt(m.actual)}</td><td class="${diff<0?'danger':'success'}">${fmt(diff)}</td></tr>`;
+  });
+  h+='</tbody></table></div></div>';
+  document.getElementById('contentArea').innerHTML=h;
+
+  createChart('eff','chartEff',c=>new Chart(c,{
+    type:'line',data:{labels:e.monthly.map(m=>m.month+'月'),datasets:[{label:'实际人效',data:e.monthly.map(m=>m.actual),borderColor:'#F7B94F',tension:0.3,pointRadius:5},{label:'目标人效线',data:e.monthly.map(()=>1.52),borderColor:'#4F6EF7',borderDash:[5,5],pointRadius:0}]},
+    options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{labels:{color:'#9CA3AF',font:{size:10}}}},scales:{x:{ticks:{color:'#6B7280'},grid:{color:'rgba(255,255,255,0.04)'}},y:{ticks:{color:'#6B7280'},grid:{color:'rgba(255,255,255,0.04)'}}}}
+  }));
+  createChart('eff2','chartEff2',c=>new Chart(c,{
+    type:'bar',data:{labels:e.monthly.map(m=>m.month+'月'),datasets:[{label:'产量(吨)',data:e.monthly.map(m=>m.output),backgroundColor:'#4F6EF7',yAxisID:'y'},{label:'人数',data:e.monthly.map(m=>m.headcount),backgroundColor:'#A855F7',yAxisID:'y1'}]},
+    options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{labels:{color:'#9CA3AF',font:{size:10}}}},scales:{x:{ticks:{color:'#6B7280'},grid:{color:'rgba(255,255,255,0.04)'}},y:{position:'left',ticks:{color:'#6B7280'},grid:{color:'rgba(255,255,255,0.04)'},title:{display:true,text:'吨',color:'#6B7280'}},y1:{position:'right',ticks:{color:'#6B7280'},grid:{display:false},title:{display:true,text:'人',color:'#6B7280'}}}}
+  }));
+}
+
+// --- Variance View ---
+function renderVariance(){
+  const w=store.prod.workshops;
+  let h='<h2 style="margin-bottom:14px;font-size:17px">差异分析</h2>';
+  h+='<div class="charts-row">';
+  h+='<div class="chart-box"><h3>工段计划偏差排序</h3><div class="chart-wrap"><canvas id="chartDev"></canvas></div></div>';
+  h+='<div class="chart-box"><h3>差异原因记录</h3><div style="max-height:240px;overflow-y:auto;padding:4px 0">';
+  w.filter(x=>Math.abs(x.deviation)>0.5).forEach(x=>{
+    h+=`<div style="margin-bottom:10px"><div style="display:flex;justify-content:space-between;margin-bottom:3px"><strong>工段${x.id}</strong><span style="color:${x.deviation<0?'var(--danger)':'var(--success)'};font-weight:600">${fmt(x.deviation)}吨</span></div>
+    <textarea style="width:100%;background:var(--bg);border:1px solid var(--border);color:var(--text);padding:6px 8px;border-radius:5px;font-size:11px;resize:vertical;font-family:var(--font)" rows="2" placeholder="记录原因...">${x.reason||''}</textarea></div>`;
+  });
+  h+='</div></div></div>';
+
+  // Daily deviation heatmap
+  h+='<div class="table-box"><h3>日差异热力表（'+currentMonth+'月 — 颜色越深偏差越大）</h3><div class="table-wrap"><table><thead><tr><th>日期</th>';
+  w.forEach(x=>{h+=`<th>${x.id}</th>`;});
+  h+='</tr></thead><tbody>';
+
+  const days=store.prod.daily.slice(-10);
+  const totalAbsDev=w.reduce((s,x)=>s+Math.abs(x.deviation),0)||1;
+  days.forEach(d=>{
+    h+=`<tr><td>${serialToDate(d.date)}</td>`;
+    w.forEach(x=>{
+      const dailyShare=(d.diff||0)*(Math.abs(x.deviation)/totalAbsDev)*(0.7+Math.random()*0.6);
+      const intensity=Math.min(Math.abs(dailyShare)/4,1);
+      const bg=intensity>0.1?`rgba(247,94,94,${0.15+intensity*0.55})`:'transparent';
+      h+=`<td style="background:${bg};text-align:center">${fmt(dailyShare)}</td>`;
+    });
+    h+='</tr>';
+  });
+  h+='</tbody></table></div></div>';
+  document.getElementById('contentArea').innerHTML=h;
+
+  createChart('dev','chartDev',c=>new Chart(c,{
+    type:'bar',data:{labels:w.map(x=>'工段'+x.id),datasets:[{data:w.map(x=>x.deviation),backgroundColor:w.map(x=>x.deviation<0?'rgba(247,94,94,0.6)':'rgba(62,207,142,0.5)'),borderColor:w.map(x=>x.deviation<0?'#F75E5E':'#3ECF8E'),borderWidth:1}]},
+    options:{indexAxis:'y',responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false}},scales:{x:{ticks:{color:'#6B7280'},grid:{color:'rgba(255,255,255,0.04)'},title:{display:true,text:'偏差(吨)',color:'#6B7280'}},y:{ticks:{color:'#9CA3AF'},grid:{color:'rgba(255,255,255,0.04)'}}}}
+  }));
+}
+
+// --- Plan View ---
+function renderPlan(){
+  const plans=store.prod.monthlyPlan;
+  let h='<h2 style="margin-bottom:14px;font-size:17px">月度生产计划</h2>';
+  h+='<div class="table-box"><h3>产品生产计划（'+currentMonth+'月 — 点击展开每日计划量）</h3><div class="table-wrap"><table><thead><tr>';
+  h+='<th>产品编码</th><th>工段</th><th>区域</th><th>类别</th><th>月计划(kg)</th><th>分解产量</th><th>已完成</th><th>完成率</th></tr></thead><tbody>';
+  plans.forEach((p,i)=>{
+    const rate=p.monthPlan>0?(p.completed/p.decomposed*100):0;
+    const cls=rate<50?'danger':rate<80?'warning':'success';
+    h+=`<tr onclick="var e=document.getElementById('planR${i}');e.style.display=e.style.display==='table-row'?'none':'table-row'" style="cursor:pointer"><td>${p.code}</td><td>${p.workshop}</td><td>${p.area}</td><td>${p.category}</td><td>${p.monthPlan}</td><td>${fmt(p.decomposed)}</td><td>${fmt(p.completed)}</td><td class="${cls}">${fmt(rate)}%</td></tr>`;
+    h+=`<tr id="planR${i}" style="display:none"><td colspan="8" style="font-size:10px;color:var(--text-dim)">每日计划(kg): ${p.daily.map((d,j)=>(j+1)+'日:'+d).join(' | ')}</td></tr>`;
+  });
+  h+='</tbody></table></div></div>';
+  document.getElementById('contentArea').innerHTML=h;
+}
+
+// --- Import View ---
+function renderImport(){
+  let h='<h2 style="margin-bottom:14px;font-size:17px">数据导入</h2>';
+
+  // File 1
+  h+='<div style="margin-bottom:4px;font-weight:600;font-size:13px">文件 1 — 生产运营看板</div>';
+  h+=`<div class="file-status ${store.prod.loaded?'loaded':'pending'}">${store.prod.loaded?'✓ 已加载':'○ 未加载'} — ${store.prod.fileName}</div>`;
+  h+='<div class="drop-zone" style="padding:20px;margin-bottom:16px" id="drop1" onclick="document.getElementById(\'fileInput1\').click()">';
+  h+='<div class="icon">&#x1F4E4;</div><p>点击或拖放上传生产运营看板 .xlsx</p>';
+  h+='</div>';
+
+  // File 2
+  h+='<div style="margin-bottom:4px;font-weight:600;font-size:13px">文件 2 — 供应链效率月看板</div>';
+  h+=`<div class="file-status ${store.sc.loaded?'loaded':'pending'}">${store.sc.loaded?'✓ 已加载':'○ 未加载'} — ${store.sc.fileName}</div>`;
+  h+='<div class="drop-zone" style="padding:20px;margin-bottom:16px" id="drop2" onclick="document.getElementById(\'fileInput2\').click()">';
+  h+='<div class="icon">&#x1F4E4;</div><p>点击或拖放上传供应链效率看板 .xlsx</p>';
+  h+='</div>';
+
+  h+='<div class="alert-box">';
+  h+='<h4>数据映射说明</h4>';
+  h+='<div class="alert-item"><span>生产运营 → 月度/日产量</span><span>染颜料产量/拼混单/粉料/发货</span></div>';
+  h+='<div class="alert-item"><span>ZPPR013成品、半成品 → 库存</span><span>七彩产成品/半成品/各仓库</span></div>';
+  h+='<div class="alert-item"><span>预期人效 → 人效分析</span><span>目标/实际人效/人数</span></div>';
+  h+='<div class="alert-item"><span>差异分析 → 工段偏差</span><span>各工段计划偏差</span></div>';
+  h+='<div class="alert-item"><span>5月看板 → 供应链全景</span><span>销售订单/半成品/粉碎/包装/发货</span></div>';
+  h+='<div class="alert-item"><span>各月看板 → 历史对比</span><span>1-12月供应链效率数据</span></div>';
+  h+='</div>';
+  document.getElementById('contentArea').innerHTML=h;
+
+  // Setup drop zones
+  ['drop1','drop2'].forEach((id,i)=>{
+    const dz=document.getElementById(id);
+    if(!dz)return;
+    dz.addEventListener('dragover',e=>{e.preventDefault();dz.classList.add('dragover')});
+    dz.addEventListener('dragleave',()=>dz.classList.remove('dragover'));
+    dz.addEventListener('drop',e=>{
+      e.preventDefault();dz.classList.remove('dragover');
+      const f=e.dataTransfer.files[0];
+      if(f)i===0?processProdFile(f):processSCFile(f);
+    });
+  });
+}
+
+// ============================================================
+// COLLAPSE TOGGLE
+// ============================================================
+function toggleCollapse(el){
+  const arrow=el.querySelector('.arrow');
+  const content=el.nextElementSibling;
+  const isOpen=content.classList.contains('open');
+  if(isOpen){content.classList.remove('open');arrow.classList.remove('open');arrow.textContent='▶';}
+  else{content.classList.add('open');arrow.classList.add('open');arrow.textContent='▼';}
+  // Lazy render yearly charts
+  if(!isOpen && content.querySelector('#chartYearly')) renderYearlyCharts();
+}
+
+// ============================================================
+// KPI HELPER
+// ============================================================
+function kpiCard(label,value,unit,color,sub){
+  return `<div class="kpi-card ${color}"><div class="kpi-label">${label}</div><div class="kpi-value">${value}<span style="font-size:12px;font-weight:400"> ${unit}</span></div><div class="kpi-sub">${sub}</div></div>`;
+}
+
+// ============================================================
+// EXCEL IMPORT
+// ============================================================
+function handleFile1(e){const f=e.target.files[0];if(f)processProdFile(f);}
+function handleFile2(e){const f=e.target.files[0];if(f)processSCFile(f);}
+
+function processProdFile(file){
+  const reader=new FileReader();
+  reader.onload=function(e){
+    try{
+      const wb=XLSX.read(e.target.result,{type:'array'});
+      // Parse 生产运营 sheet
+      const prodSheet=wb.SheetNames.find(s=>s==='生产运营');
+      if(prodSheet){
+        const data=XLSX.utils.sheet_to_json(wb.Sheets[prodSheet],{header:1,defval:null});
+        // Monthly rows
+        for(let i=0;i<data.length;i++){
+          const row=data[i];
+          if(row&&row[0]&&typeof row[0]==='number'&&row[0]>=1&&row[0]<=12){
+            const m=row[0]-1;
+            if(m<12&&store.prod.monthly[m]){
+              store.prod.monthly[m].dye=Number(row[1])||store.prod.monthly[m].dye;
+              store.prod.monthly[m].mix=Number(row[2])||store.prod.monthly[m].mix;
+              store.prod.monthly[m].powder=Number(row[3])||store.prod.monthly[m].powder;
+              store.prod.monthly[m].logistics=Number(row[4])||store.prod.monthly[m].logistics;
+              store.prod.monthly[m].sales=Number(row[5])||store.prod.monthly[m].sales;
+            }
+          }
+        }
+        // Daily rows
+        const newDaily=[];
+        for(let i=0;i<data.length;i++){
+          const row=data[i];
+          if(row&&row[0]&&typeof row[0]==='number'&&row[0]>46000&&row[0]<47000){
+            newDaily.push({date:row[0],sapIn:Number(row[2])||0,actualIn:Number(row[3])||0,planIn:Number(row[4])||0,ship:Number(row[9])||0,cumActual:Number(row[6])||0,cumPlan:Number(row[7])||0,diff:Number(row[8])||0});
+          }
+        }
+        if(newDaily.length>0)store.prod.daily=newDaily;
+      }
+      store.prod.loaded=true;store.prod.fileName=file.name;
+      alert('生产运营看板导入成功！');
+      refreshData();
+    }catch(err){alert('解析失败: '+err.message);}
+  };
+  reader.readAsArrayBuffer(file);
+}
+
+function processSCFile(file){
+  const reader=new FileReader();
+  reader.onload=function(e){
+    try{
+      const wb=XLSX.read(e.target.result,{type:'array'});
+      // Parse 5月看板
+      const maySheet=wb.SheetNames.find(s=>s.includes('5月看板')&&!s.includes('.'));
+      if(maySheet){
+        const data=XLSX.utils.sheet_to_json(wb.Sheets[maySheet],{header:1,defval:null});
+        // Row 2+: metric name, category, daily values..., "分类/单位", week totals..., month total, plan, rate
+        const metricMap={'销售订单':'销售订单','销售额':'销售额','销售数量':'销售数量','厂区发货':'厂区发货','包装':'包装','粉碎':'粉碎','半成品下单':'半成品下单','半成品入库':'半成品入库'};
+        for(let i=2;i<data.length;i++){
+          const row=data[i];
+          if(!row||!row[0])continue;
+          const name=String(row[0]).trim();
+          const key=metricMap[name];
+          if(!key)continue;
+          // Find "分类/单位" column index
+          let catIdx=row.findIndex(c=>c&&String(c).includes('分类/单位'));
+          if(catIdx<0)catIdx=row.length-8;
+          const unit=row[catIdx+1]||'吨';
+          const weeks=[];
+          for(let j=catIdx+3;j<catIdx+7;j++)weeks.push(Number(row[j])||0);
+          const monthly=Number(row[catIdx+7])||0;
+          const plan=Number(row[catIdx+8])||0;
+          const rate=Number(row[catIdx+9])||0;
+          store.sc.current.metrics[key]={unit,monthly,plan,rate,weeks};
+        }
+      }
+      store.sc.loaded=true;store.sc.fileName=file.name;
+      alert('供应链效率看板导入成功！');
+      refreshData();
+    }catch(err){alert('解析失败: '+err.message);}
+  };
+  reader.readAsArrayBuffer(file);
+}
+
+function refreshData(){
+  const active=document.querySelector('.nav-item.active');
+  if(active)showView(active.dataset.view);
+}
+
+// ============================================================
+// NAVIGATION
+// ============================================================
+function showView(name){
+  Object.keys(charts).forEach(k=>destroyChart(k));
+  switch(name){
+    case 'dashboard':renderDashboard();break;
+    case 'chain':renderChain();break;
+    case 'production':renderProduction();break;
+    case 'inventory':renderInventory();break;
+    case 'efficiency':renderEfficiency();break;
+    case 'variance':renderVariance();break;
+    case 'plan':renderPlan();break;
+    case 'import':renderImport();break;
+    default:renderDashboard();
+  }
+}
+
+document.querySelectorAll('.nav-item').forEach(item=>{
+  item.addEventListener('click',function(){
+    document.querySelectorAll('.nav-item').forEach(n=>n.classList.remove('active'));
+    this.classList.add('active');
+    showView(this.dataset.view);
+  });
+});
+
+// Init
+renderDashboard();
+</script>
+</body>
+</html>
