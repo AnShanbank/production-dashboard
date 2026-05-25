@@ -683,7 +683,7 @@ function renderInventory(){
   document.getElementById('contentArea').innerHTML=h;
 
   createChart('inv','chartInv',c=>new Chart(c,{
-    type:'bar',data:{labels:inv.map(i=>i.code),datasets:[{label:'库存(吨)',data:inv.map(i=>i.stock),backgroundColor:inv.map(i=>i.stock<10?'rgba(247,94,94,0.6)':'rgba(79,110,247,0.5)')}]},
+    type:'bar',data:{labels:inv.slice(0,25).map(i=>i.code),datasets:[{label:'库存(吨)',data:inv.slice(0,25).map(i=>i.stock),backgroundColor:inv.slice(0,25).map(i=>i.stock<10?'rgba(247,94,94,0.6)':'rgba(79,110,247,0.5)')}]},
     options:{indexAxis:'y',responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false}},scales:{x:{ticks:{color:'#6B7280'},grid:{color:'rgba(255,255,255,0.04)'}},y:{ticks:{color:'#9CA3AF',font:{size:10}},grid:{color:'rgba(255,255,255,0.04)'}}}}
   }));
 }
@@ -850,25 +850,24 @@ function processProdFile(file){
   reader.onload=function(e){
     try{
       const wb=XLSX.read(e.target.result,{type:'array'});
-      // Parse 生产运营 sheet
+
+      // ---- 1. 生产运营 → monthly + daily + regions ----
       const prodSheet=wb.SheetNames.find(s=>s==='生产运营');
       if(prodSheet){
         const data=XLSX.utils.sheet_to_json(wb.Sheets[prodSheet],{header:1,defval:null});
-        // Monthly rows
+        // Monthly
         for(let i=0;i<data.length;i++){
           const row=data[i];
           if(row&&row[0]&&typeof row[0]==='number'&&row[0]>=1&&row[0]<=12){
             const m=row[0]-1;
-            if(m<12&&store.prod.monthly[m]){
-              store.prod.monthly[m].dye=Number(row[1])||store.prod.monthly[m].dye;
-              store.prod.monthly[m].mix=Number(row[2])||store.prod.monthly[m].mix;
-              store.prod.monthly[m].powder=Number(row[3])||store.prod.monthly[m].powder;
-              store.prod.monthly[m].logistics=Number(row[4])||store.prod.monthly[m].logistics;
-              store.prod.monthly[m].sales=Number(row[5])||store.prod.monthly[m].sales;
-            }
+            store.prod.monthly[m].dye=Number(row[1])||0;
+            store.prod.monthly[m].mix=Number(row[2])||0;
+            store.prod.monthly[m].powder=Number(row[3])||0;
+            store.prod.monthly[m].logistics=Number(row[4])||0;
+            store.prod.monthly[m].sales=Number(row[5])||0;
           }
         }
-        // Daily rows
+        // Daily
         const newDaily=[];
         for(let i=0;i<data.length;i++){
           const row=data[i];
@@ -877,11 +876,163 @@ function processProdFile(file){
           }
         }
         if(newDaily.length>0)store.prod.daily=newDaily;
+        // Regions (rows like 制造A区 / 制造B区 / 制造C区)
+        for(let i=0;i<data.length;i++){
+          const row=data[i];
+          if(!row||!row[0])continue;
+          const name=String(row[0]).trim();
+          const r=store.prod.regions.find(r=>name.includes(r.name));
+          if(r){
+            r.plan=Number(row[1])||r.plan;
+            r.actual=Number(row[2])||r.actual;
+            r.sap=Number(row[3])||r.sap;
+          }
+        }
       }
+
+      // ---- 2. ZPPR013成品、半成品 → inventory ----
+      const invSheet=wb.SheetNames.find(s=>s&&s.includes('ZPPR013'));
+      if(invSheet){
+        const invData=XLSX.utils.sheet_to_json(wb.Sheets[invSheet],{header:1,defval:null});
+        const newInv=[];
+        const seen=new Set();
+        for(let i=1;i<invData.length;i++){
+          const row=invData[i];
+          if(!row||!row[0])continue;
+          const raw=String(row[0]).trim();
+          if(!raw||seen.has(raw))continue;
+          const stock=Number(row[8])||0;
+          const semiStock=Number(row[5])||0;
+          if(stock>0||semiStock>0){
+            seen.add(raw);
+            newInv.push({code:raw,stock,semiStock,change:0,daily:0});
+          }
+        }
+        if(newInv.length>0)store.prod.inventory=newInv;
+      }
+
+      // ---- 3. 预期人效 → efficiency ----
+      const effSheet=wb.SheetNames.find(s=>s==='预期人效');
+      if(effSheet){
+        const data=XLSX.utils.sheet_to_json(wb.Sheets[effSheet],{header:1,defval:null});
+        if(data[0])store.prod.efficiency.yearlyTarget=Number(data[0][1])||store.prod.efficiency.yearlyTarget;
+        if(data[1])store.prod.efficiency.cumulativeActual=Number(data[1][3])||store.prod.efficiency.cumulativeActual;
+        // Monthly rows (rows 4-15 in 预期人效)
+        for(let i=4;i<Math.min(data.length,16);i++){
+          const row=data[i];
+          if(!row||!row[0])continue;
+          const mth=parseInt(row[0]);
+          if(!mth||mth<1||mth>12)continue;
+          const mi=mth-1;
+          if(mi<store.prod.efficiency.monthly.length){
+            const em=store.prod.efficiency.monthly[mi];
+            em.headcount=Number(row[1])||em.headcount;
+            em.target=Number(row[2])||em.target;
+            em.output=Number(row[4])||em.output;
+            em.actual=Number(row[6])||em.actual;
+          }
+        }
+      }
+
+      // ---- 4. 差异分析 → workshops ----
+      const devSheet=wb.SheetNames.find(s=>s==='差异分析');
+      if(devSheet){
+        const data=XLSX.utils.sheet_to_json(wb.Sheets[devSheet],{header:1,defval:null});
+        const newWS=[], seenWS=new Set();
+        // First pass: find header row with workshop IDs
+        let headerRow=-1;
+        for(let i=0;i<data.length;i++){
+          const row=data[i];
+          if(row&&row[0]&&String(row[0]).trim()==='日期'){
+            // Next columns are workshop IDs
+            const wsIds=[];
+            for(let j=1;j<row.length;j++){
+              const id=parseInt(row[j]);
+              if(id&&!isNaN(id))wsIds.push(String(id));
+            }
+            if(wsIds.length>0){
+              headerRow=i;
+              // Collect deviations from rows before header
+              for(let k=0;k<headerRow;k++){
+                const r=data[k];
+                if(!r||!r[0])continue;
+                const wid=parseInt(r[0]);
+                if(wid&&!isNaN(wid)&&!seenWS.has(String(wid))){
+                  const dev=Number(r[1])||0;
+                  const reason=r[3]||'';
+                  const existing=store.prod.workshops.find(w=>w.id===String(wid));
+                  seenWS.add(String(wid));
+                  newWS.push({id:String(wid),deviation:dev,category:existing?existing.category:'',reason});
+                }
+              }
+            }
+            break;
+          }
+        }
+        // If no header found, fallback: parse directly
+        if(headerRow<0){
+          for(let i=0;i<data.length;i++){
+            const row=data[i];
+            if(!row||!row[0])continue;
+            const wid=parseInt(row[0]);
+            if(!wid||isNaN(wid))continue;
+            const name=String(wid);
+            if(seenWS.has(name))continue;
+            const dev=Number(row[1])||0;
+            const existing=store.prod.workshops.find(w=>w.id===name);
+            seenWS.add(name);
+            newWS.push({id:name,deviation:dev,category:existing?existing.category:'',reason:row[3]||''});
+          }
+        }
+        // Also include workshops from header row (those with zero deviation only in header)
+        if(headerRow>=0){
+          const hRow=data[headerRow];
+          for(let j=1;j<hRow.length;j++){
+            const id=parseInt(hRow[j]);
+            if(!id||isNaN(id))continue;
+            const name=String(id);
+            if(!seenWS.has(name)){
+              const existing=store.prod.workshops.find(w=>w.id===name);
+              seenWS.add(name);
+              newWS.push({id:name,deviation:0,category:existing?existing.category:'',reason:''});
+            }
+          }
+        }
+        if(newWS.length>0)store.prod.workshops=newWS;
+      }
+
+      // ---- 5. 月度生产计划 → monthlyPlan ----
+      const planSheet=wb.SheetNames.find(s=>s==='月度生产计划');
+      if(planSheet){
+        const data=XLSX.utils.sheet_to_json(wb.Sheets[planSheet],{header:1,defval:null});
+        const newPlans=[];
+        for(let i=1;i<data.length;i++){
+          const row=data[i];
+          if(!row||!row[0])continue;
+          const code=String(row[0]).trim();
+          if(!code)continue;
+          const mp=Number(row[4])||0;
+          if(mp<=0)continue;
+          const daily=[];
+          for(let j=8;j<Math.min(row.length,8+31);j++)daily.push(Number(row[j])||0);
+          newPlans.push({
+            code,
+            workshop:String(row[1]||'').trim(),
+            area:String(row[2]||'').trim(),
+            category:String(row[3]||'').trim(),
+            monthPlan:mp,
+            decomposed:Number(row[5])||0,
+            completed:Number(row[7])||0,
+            daily
+          });
+        }
+        if(newPlans.length>0)store.prod.monthlyPlan=newPlans;
+      }
+
       store.prod.loaded=true;store.prod.fileName=file.name;
-      alert('生产运营看板导入成功！');
+      alert('生产运营看板导入成功！已解析：月度产量、日跟踪、库存('+store.prod.inventory.length+'项)、人效、工段偏差、生产计划');
       refreshData();
-    }catch(err){alert('解析失败: '+err.message);}
+    }catch(err){alert('解析失败: '+err.message);console.error(err);}
   };
   reader.readAsArrayBuffer(file);
 }
@@ -891,34 +1042,134 @@ function processSCFile(file){
   reader.onload=function(e){
     try{
       const wb=XLSX.read(e.target.result,{type:'array'});
-      // Parse 5月看板
-      const maySheet=wb.SheetNames.find(s=>s.includes('5月看板')&&!s.includes('.'));
-      if(maySheet){
-        const data=XLSX.utils.sheet_to_json(wb.Sheets[maySheet],{header:1,defval:null});
-        // Row 2+: metric name, category, daily values..., "分类/单位", week totals..., month total, plan, rate
-        const metricMap={'销售订单':'销售订单','销售额':'销售额','销售数量':'销售数量','厂区发货':'厂区发货','包装':'包装','粉碎':'粉碎','半成品下单':'半成品下单','半成品入库':'半成品入库'};
+
+      // Helper: locate summary columns in a row by finding known metric name
+      const knownMetrics=['销售订单','内贸销售订单','外贸销售订单','销售额','内贸销售额','外贸销售额','销售数量','内贸销售数量','外贸销售数量','厂区发货','包装','粉碎','半成品下单','拼混单','半成品入库','生产入库','库存数据'];
+      function findNameIdx(row){
+        // Search from col 28+ first (summary section after daily data)
+        for(let j=Math.min(28,Math.floor(row.length/2));j<row.length;j++){
+          const v=String(row[j]||'').trim();
+          if(knownMetrics.includes(v))return j;
+        }
+        // Fallback: search from beginning
+        for(let j=0;j<row.length;j++){
+          const v=String(row[j]||'').trim();
+          if(knownMetrics.includes(v))return j;
+        }
+        return -1;
+      }
+
+      // ---- 1. Parse current month sheet ----
+      const monthSheets=['1月看板','2月看板','3月看板','4月看板','5月看板','6月看板','7月看板','8月看板','9月看板','10月看板','11月看板','12月看板'];
+      let curSheet=null;
+      for(let mn=currentMonth;mn>=1;mn--){
+        curSheet=wb.SheetNames.find(s=>s===monthSheets[mn-1]);
+        if(curSheet)break;
+      }
+      if(!curSheet)curSheet=wb.SheetNames.find(s=>s && monthSheets.includes(s));
+
+      if(curSheet){
+        const data=XLSX.utils.sheet_to_json(wb.Sheets[curSheet],{header:1,defval:null});
+        const metricMap={
+          '销售订单':'销售订单','内贸销售订单':'内贸订单','外贸销售订单':'外贸订单',
+          '销售额':'销售额','内贸销售额':'内贸销售额','外贸销售额':'外贸销售额',
+          '销售数量':'销售数量','内贸销售数量':'内贸销量','外贸销售数量':'外贸销量',
+          '厂区发货':'厂区发货','包装':'包装','粉碎':'粉碎',
+          '半成品下单':'半成品下单','拼混单':'半成品下单',
+          '半成品入库':'半成品入库','生产入库':'半成品入库',
+          '库存数据':'库存数据'
+        };
         for(let i=2;i<data.length;i++){
           const row=data[i];
           if(!row||!row[0])continue;
-          const name=String(row[0]).trim();
+          const ni=findNameIdx(row);
+          if(ni<0)continue;
+          const name=String(row[ni]||'').trim();
           const key=metricMap[name];
           if(!key)continue;
-          // Find "分类/单位" column index
-          let catIdx=row.findIndex(c=>c&&String(c).includes('分类/单位'));
-          if(catIdx<0)catIdx=row.length-8;
-          const unit=row[catIdx+1]||'吨';
-          const weeks=[];
-          for(let j=catIdx+3;j<catIdx+7;j++)weeks.push(Number(row[j])||0);
-          const monthly=Number(row[catIdx+7])||0;
-          const plan=Number(row[catIdx+8])||0;
-          const rate=Number(row[catIdx+9])||0;
-          store.sc.current.metrics[key]={unit,monthly,plan,rate,weeks};
+          const unit=String(row[ni+1]||'').trim()||'吨';
+          const weeks=[Number(row[ni+2])||0,Number(row[ni+3])||0,Number(row[ni+4])||0,Number(row[ni+5])||0];
+          const monthly=Number(row[ni+6])||0;
+          const plan=Number(row[ni+7])||0;
+          const rate=Number(row[ni+8])||0;
+          if(monthly>0||weeks.some(w=>w>0)){
+            store.sc.current.metrics[key]={unit,monthly,plan,rate,weeks};
+          }
+        }
+        // Merge 内贸+外贸 into 销售订单 if split
+        const dom=store.sc.current.metrics['内贸订单'];
+        const frn=store.sc.current.metrics['外贸订单'];
+        if(dom||frn){
+          const merged={unit:'吨',monthly:(dom?dom.monthly:0)+(frn?frn.monthly:0),plan:0,rate:0,weeks:[0,0,0,0]};
+          if(dom){merged.plan+=dom.plan||0;dom.weeks.forEach((w,i)=>{merged.weeks[i]+=w||0});}
+          if(frn){merged.plan+=frn.plan||0;frn.weeks.forEach((w,i)=>{merged.weeks[i]+=w||0});}
+          if(merged.plan>0)merged.rate=merged.monthly/merged.plan;
+          store.sc.current.metrics['销售订单']=merged;
+          delete store.sc.current.metrics['内贸订单'];
+          delete store.sc.current.metrics['外贸订单'];
         }
       }
+
+      // ---- 2. Parse 对比 sheet for historical comparison ----
+      const compSheet=wb.SheetNames.find(s=>s==='对比');
+      if(compSheet){
+        const data=XLSX.utils.sheet_to_json(wb.Sheets[compSheet],{header:1,defval:null});
+        const sections=[];
+        let sectionStart=-1;
+        for(let i=0;i<data.length;i++){
+          const row=data[i];
+          if(!row)continue;
+          let isHeader=false;
+          for(let j=1;j<Math.min(row.length,9);j++){
+            const v=String(row[j]||'');
+            if(v.includes('第一周累计')){isHeader=true;break;}
+          }
+          if(isHeader){
+            if(sectionStart>=0){
+              // Parse previous section
+              const metrics={};
+              for(let k=sectionStart;k<i;k++){
+                const dr=data[k];
+                if(!dr||!dr[0])continue;
+                const nm=String(dr[0]).trim();
+                const mm={'销售订单':'销售订单','销售额':'销售额','销售数量':'销售数量','半成品入库':'半成品入库'};
+                const mk=mm[nm];
+                if(mk){
+                  metrics[mk]={monthly:Number(dr[6])||0,plan:Number(dr[7])||0,rate:Number(dr[8])||0,unit:mk==='销售额'?'万元':'吨',weeks:[]};
+                }
+              }
+              if(Object.keys(metrics).length>0)sections.push(metrics);
+            }
+            sectionStart=i+1;
+          }
+        }
+        // Parse final section after last header
+        if(sectionStart>=0 && sectionStart<data.length){
+          const metrics={};
+          for(let k=sectionStart;k<data.length;k++){
+            const dr=data[k];
+            if(!dr||!dr[0])continue;
+            const nm=String(dr[0]).trim();
+            const mm={'销售订单':'销售订单','销售额':'销售额','销售数量':'销售数量','半成品入库':'半成品入库'};
+            const mk=mm[nm];
+            if(mk){
+              metrics[mk]={monthly:Number(dr[6])||0,plan:Number(dr[7])||0,rate:Number(dr[8])||0,unit:mk==='销售额'?'万元':'吨',weeks:[]};
+            }
+          }
+          if(Object.keys(metrics).length>0)sections.push(metrics);
+        }
+        // Assign months: first section = currentMonth-1, second = currentMonth-2
+        const comparison=[];
+        for(let si=0;si<sections.length;si++){
+          comparison.push({month:currentMonth-1-si,metrics:sections[si]});
+        }
+        if(comparison.length>0)store.sc.comparison=comparison;
+      }
+
       store.sc.loaded=true;store.sc.fileName=file.name;
-      alert('供应链效率看板导入成功！');
+      alert('供应链效率看板导入成功！当前月份：'+store.sc.current.month+'月');
       refreshData();
-    }catch(err){alert('解析失败: '+err.message);}
+    }catch(err){alert('解析失败: '+err.message);console.error(err);}
   };
   reader.readAsArrayBuffer(file);
 }
