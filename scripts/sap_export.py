@@ -329,6 +329,41 @@ def export_zmmr001(session):
     print(f'  [OK] {name} 完成')
 
 
+def export_zmmr001_z400(session):
+    """ZMMR001 — 中间体库存报表 (评估类 Z400)"""
+    name = 'ZMMR001 中间体库存(Z400)'
+    filename = f'ZHONGJT_Z400_{TODAY}.XLSX'
+    print('\n' + '=' * 50)
+    print(f'  {name}')
+    print(f'  工厂: 1010, 评估类: Z400, 库位: 8302')
+    print('=' * 50)
+
+    enter_tcode(session, 'ZMMR001')
+    fill_field(session, 'S_WERKS-LOW', '1010')
+    fill_field(session, 'S_BKLAS-LOW', 'Z400')
+
+    # 库存地点多选 (8302)
+    time.sleep(1)
+    try:
+        session.findById("wnd[0]/usr/btn%_S_LGORT_%_APP_%-VALU_PUSH").press()
+        time.sleep(0.5)
+        session.findById(
+            'wnd[1]/usr/tabsTAB_STRIP/tabpSIVA/'
+            'ssubSCREEN_HEADER:SAPLALDB:3010/'
+            'tblSAPLALDBSINGLE/ctxtRSCSEL_255-SLOW_I[1,1]'
+        ).text = '8302'
+        session.findById('wnd[1]/tbar[0]/btn[8]').press()
+        time.sleep(0.5)
+    except Exception as e:
+        print(f'  [WARN] Storage location selection: {e}')
+
+    execute(session)
+    change_layout(session, 47)
+    export_spreadsheet(session, filename)
+    collect_file(filename)
+    print(f'  [OK] {name} 完成')
+
+
 # ============================================================
 # MAIN
 # ============================================================
@@ -339,6 +374,7 @@ TCodes = {
     'ZSDR016': export_zsdr016,
     'ZPPR013': export_zppr013,
     'ZMMR001': export_zmmr001,
+    'ZMMR001_Z400': export_zmmr001_z400,
 }
 
 
