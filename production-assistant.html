@@ -243,7 +243,7 @@ td.success{color:var(--success)}
     <span style="font-size:11px;color:var(--text-dim)" id="fileStatus">供应链数据已就绪</span>
     <span style="font-size:10px;color:var(--accent);display:none" id="savedBadge"></span>
     <button class="btn btn-sm" id="themeToggle" onclick="toggleTheme()" title="切换主题">&#x1F31E;</button>
-    <button class="btn btn-sm btn-primary" onclick="refreshData()" title="自动识别最新数据文件并重建">&#x21BB; 一键刷新数据</button>
+    <button class="btn btn-sm btn-primary" onclick="autoImportFolder()" title="选择数据源文件夹，自动匹配最新文件">&#x21BB; 一键刷新数据</button>
 	    <button class="btn btn-sm" onclick="exportData()" title="导出当前数据为 data.js">&#x1F4BE; 导出</button>
     <button class="btn btn-primary btn-sm" onclick="document.querySelector('[data-view=import]').click()">&#x1F4C1; 导入</button>
     <button class="btn btn-sm" onclick="lockApp()" title="锁定屏幕">&#x1F512;</button>
@@ -1852,7 +1852,12 @@ function renderPlan6(){
 
 // --- Import View ---
 function renderImport(){
-  var h='<h2 style="margin-bottom:14px;font-size:17px">数据导入</h2>';
+  var h='<h2 style="margin-bottom:14px;font-size:17px">数据导入</h2>
+		h+='<div style="margin-bottom:16px">';
+		h+='<button class="btn btn-primary" onclick="autoImportFolder()" style="font-size:14px;padding:10px 24px">&#x1F4C1; 自动识别文件夹</button>';
+		h+='<span style="font-size:11px;color:var(--text-muted);margin-left:12px">选择 1.数据源 文件夹，自动匹配最新文件</span>';
+		h+='</div><hr style="border-color:var(--border);margin:16px 0">';
+';
   var files=[
     { id:'dept1', label:'生产中心运营看板（制造一部）', desc:'生产运营/进度表/差异分析/人效/月度计划/库存', file:store.dept1 },
     { id:'dept2', label:'生产中心运营看板（制造二部）', desc:'生产运营/进度表/差异分析/人效/月度计划/库存', file:store.dept2 },
@@ -2476,7 +2481,60 @@ function exportData() {
   document.body.removeChild(a);
   setTimeout(function(){ URL.revokeObjectURL(url); }, 100);
 }
-async function refreshData(){
+async 
+// ============================================================
+// AUTO IMPORT FOLDER
+// ============================================================
+async function autoImportFolder() {
+  if (!('showDirectoryPicker' in window)) {
+    alert('当前浏览器不支持，请使用 Chrome 或 Edge');
+    return;
+  }
+  try {
+    var dirHandle = await window.showDirectoryPicker({ mode: 'read' });
+    var found = { dept1: null, dept2: null, inv: null, sc: null };
+    var targets = [
+      { key: 'dept1', dir: '制造一部', prefix: '生产中心运营看板', exclude: '制造二部' },
+      { key: 'dept2', dir: '制造二部', prefix: '生产中心运营看板-制造二部' },
+      { key: 'inv',   dir: '制造一部', prefix: '26年库存报表' },
+      { key: 'sc',    dir: '物流',     prefix: '事业部供应链各环节效率数据月看板' }
+    ];
+    document.getElementById('fileStatus').textContent = '正在扫描文件夹...';
+    for (var t of targets) {
+      try {
+        var sub = await dirHandle.getDirectoryHandle(t.dir);
+        var best = null, bestTime = 0;
+        for await (var [name, handle] of sub.entries()) {
+          if (handle.kind === 'file' && name.match(/.xlsx?$/i) && name.startsWith(t.prefix)) {
+            if (t.exclude && name.includes(t.exclude)) continue;
+            var f = await handle.getFile();
+            if (f.lastModified > bestTime) { bestTime = f.lastModified; best = f; }
+          }
+        }
+        found[t.key] = best;
+      } catch(e) {}
+    }
+    var loaded = [];
+    var status = document.getElementById('fileStatus');
+    if (found.dept1) { processProdFile(found.dept1, 'dept1'); loaded.push('制造一部(' + (found.dept1.name||'') + ')'); }
+    if (found.dept2) { processProdFile(found.dept2, 'dept2'); loaded.push('制造二部(' + (found.dept2.name||'') + ')'); }
+    if (found.inv)   { processInvFile(found.inv); loaded.push('库存报表(' + (found.inv.name||'') + ')'); }
+    if (found.sc)    { processSCFile(found.sc); loaded.push('供应链(' + (found.sc.name||'') + ')'); }
+    if (loaded.length > 0) {
+      status.textContent = '已加载: ' + loaded.join(', ');
+      setTimeout(function() { status.textContent = '供应链数据已就绪'; renderImport(); }, 1500);
+    } else {
+      status.textContent = '未找到匹配文件，请确认选择了正确的数据源文件夹';
+    }
+  } catch(e) {
+    if (e.name !== 'AbortError') {
+      console.error(e);
+      document.getElementById('fileStatus').textContent = '扫描失败: ' + e.message;
+    }
+  }
+}
+
+function refreshData(){
   var btn = event.target;
   btn.disabled = true;
   btn.innerHTML = '&#x21BB; 识别中...';
