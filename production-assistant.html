@@ -243,7 +243,7 @@ td.success{color:var(--success)}
     <span style="font-size:11px;color:var(--text-dim)" id="fileStatus">供应链数据已就绪</span>
     <span style="font-size:10px;color:var(--accent);display:none" id="savedBadge"></span>
     <button class="btn btn-sm" id="themeToggle" onclick="toggleTheme()" title="切换主题">&#x1F31E;</button>
-    <button class="btn btn-sm" onclick="refreshData()">&#x21BB; 刷新</button>
+    <button class="btn btn-sm btn-primary" onclick="refreshData()" title="自动识别最新数据文件并重建">&#x21BB; 一键刷新数据</button>
 	    <button class="btn btn-sm" onclick="exportData()" title="导出当前数据为 data.js">&#x1F4BE; 导出</button>
     <button class="btn btn-primary btn-sm" onclick="document.querySelector('[data-view=import]').click()">&#x1F4C1; 导入</button>
     <button class="btn btn-sm" onclick="lockApp()" title="锁定屏幕">&#x1F512;</button>
@@ -2476,9 +2476,33 @@ function exportData() {
   document.body.removeChild(a);
   setTimeout(function(){ URL.revokeObjectURL(url); }, 100);
 }
-function refreshData(){
-  const active=document.querySelector('.nav-item.active');
-  if(active)showView(active.dataset.view);
+async function refreshData(){
+  var btn = event.target;
+  btn.disabled = true;
+  btn.innerHTML = '&#x21BB; 识别中...';
+  var status = document.getElementById('fileStatus');
+  if (status) status.textContent = '正在扫描文件夹...';
+
+  try {
+    var resp = await fetch('/api/refresh');
+    var data = await resp.json();
+    if (data.ok) {
+      if (status) status.textContent = '数据已刷新，重新加载中...';
+      // Extract matched files from output for display
+      var lines = data.output.split('\n').filter(function(l) { return l.trim().startsWith(' ') && l.includes(':'); });
+      setTimeout(function() { location.reload(); }, 500);
+    } else {
+      if (status) status.textContent = '刷新失败';
+      alert('刷新失败: ' + (data.error || '未知错误'));
+      btn.disabled = false;
+      btn.innerHTML = '&#x21BB; 刷新';
+    }
+  } catch(e) {
+    if (status) status.textContent = '连接服务器失败';
+    alert('无法连接到服务器，请确认 node server.js 已启动');
+    btn.disabled = false;
+    btn.innerHTML = '&#x21BB; 刷新';
+  }
 }
 
 // ============================================================
