@@ -1,0 +1,243 @@
+{
+  "main": {
+    "id": "3817e4970da72f9f",
+    "type": "split",
+    "children": [
+      {
+        "id": "740f0f93e343438d",
+        "type": "tabs",
+        "children": [
+          {
+            "id": "eabf83acd0f290c7",
+            "type": "leaf",
+            "state": {
+              "type": "markdown",
+              "state": {
+                "file": "专题会议/专题会议 - MOC.md",
+                "mode": "source",
+                "source": false
+              },
+              "icon": "lucide-file",
+              "title": "专题会议 - MOC"
+            }
+          }
+        ]
+      }
+    ],
+    "direction": "vertical"
+  },
+  "left": {
+    "id": "1d5fb8b84146099f",
+    "type": "split",
+    "children": [
+      {
+        "id": "2906924ec9ac9bce",
+        "type": "tabs",
+        "children": [
+          {
+            "id": "0270800c4f5ae83d",
+            "type": "leaf",
+            "state": {
+              "type": "file-explorer",
+              "state": {
+                "sortOrder": "alphabetical",
+                "autoReveal": false,
+                "showSearch": false,
+                "searchQuery": ""
+              },
+              "icon": "lucide-folder-closed",
+              "title": "文件列表"
+            }
+          },
+          {
+            "id": "8e3edb42061ae32c",
+            "type": "leaf",
+            "state": {
+              "type": "search",
+              "state": {
+                "query": "",
+                "matchingCase": false,
+                "explainSearch": false,
+                "collapseAll": false,
+                "extraContext": false,
+                "sortOrder": "alphabetical"
+              },
+              "icon": "lucide-search",
+              "title": "搜索"
+            }
+          },
+          {
+            "id": "0e6f636602e962c7",
+            "type": "leaf",
+            "state": {
+              "type": "bookmarks",
+              "state": {},
+              "icon": "lucide-bookmark",
+              "title": "书签"
+            }
+          }
+        ]
+      }
+    ],
+    "direction": "horizontal",
+    "width": 260.5
+  },
+  "right": {
+    "id": "345b96d79970ec6a",
+    "type": "split",
+    "children": [
+      {
+        "id": "411ca87e26e25d71",
+        "type": "tabs",
+        "children": [
+          {
+            "id": "ba0031001f15d144",
+            "type": "leaf",
+            "state": {
+              "type": "backlink",
+              "state": {
+                "file": "2026-06-22.md",
+                "collapseAll": false,
+                "extraContext": false,
+                "sortOrder": "alphabetical",
+                "showSearch": false,
+                "searchQuery": "",
+                "backlinkCollapsed": false,
+                "unlinkedCollapsed": true
+              },
+              "icon": "links-coming-in",
+              "title": "2026-06-22 的反向链接列表"
+            }
+          },
+          {
+            "id": "d37af3d9f9722100",
+            "type": "leaf",
+            "state": {
+              "type": "outgoing-link",
+              "state": {
+                "file": "2026-06-22.md",
+                "linksCollapsed": false,
+                "unlinkedCollapsed": true
+              },
+              "icon": "links-going-out",
+              "title": "2026-06-22 的出链列表"
+            }
+          },
+          {
+            "id": "2fbe45db9e67fedb",
+            "type": "leaf",
+            "state": {
+              "type": "tag",
+              "state": {
+                "sortOrder": "frequency",
+                "useHierarchy": true,
+                "showSearch": false,
+                "searchQuery": ""
+              },
+              "icon": "lucide-tags",
+              "title": "标签"
+            }
+          },
+          {
+            "id": "dec8d3d5d13a2b4f",
+            "type": "leaf",
+            "state": {
+              "type": "all-properties",
+              "state": {
+                "sortOrder": "frequency",
+                "showSearch": false,
+                "searchQuery": ""
+              },
+              "icon": "lucide-archive",
+              "title": "添加笔记属性"
+            }
+          },
+          {
+            "id": "54be7fe0e5e55bc4",
+            "type": "leaf",
+            "state": {
+              "type": "outline",
+              "state": {
+                "file": "2026-06-22.md",
+                "followCursor": false,
+                "showSearch": false,
+                "searchQuery": ""
+              },
+              "icon": "lucide-list",
+              "title": "2026-06-22 的大纲"
+            }
+          },
+          {
+            "id": "0a964fe140b20a97",
+            "type": "leaf",
+            "state": {
+              "type": "claudian-view",
+              "state": {},
+              "icon": "bot",
+              "title": "Claudian"
+            }
+          }
+        ],
+        "currentTab": 5
+      }
+    ],
+    "direction": "horizontal",
+    "width": 200,
+    "collapsed": true
+  },
+  "left-ribbon": {
+    "hiddenItems": {
+      "switcher:打开快速切换": false,
+      "graph:查看关系图谱": false,
+      "canvas:新建白板": false,
+      "daily-notes:打开/创建今天的日记": false,
+      "templates:插入模板": false,
+      "command-palette:打开命令面板": false,
+      "bases:新建数据库": false,
+      "realclaudian:Open Claudian": false,
+      "audio-recorder:开始/结束录音": false
+    }
+  },
+  "active": "eabf83acd0f290c7",
+  "lastOpenFiles": [
+    "专题会议/排产计划/~WRD0000.tmp",
+    "专题会议/排产计划/~$26-08-25 排产计划会.docx",
+    "专题会议/排产计划/2026-08-25 排产计划会.docx",
+    "_模板/md_to_plan_docx.py",
+    "供应链周会/2026-07-15.md",
+    "供应链周会/2026-07-29.md",
+    "供应链周会/2026-08-05.md",
+    "供应链周会/2026-08-19.md",
+    "供应链周会/2026-08-25.md",
+    "专题会议/排产计划/2026-08-25 排产计划会.md",
+    "_模板/使用说明.md",
+    "专题会议/排产计划/排产计划 - MOC.md",
+    "专题会议/排产计划",
+    "_模板/排产计划会纪要模板.md",
+    "_模板/专题会议纪要模板.md",
+    "专题会议/合理库存/2026-07-23 合理库存设定规则.md",
+    "专题会议/合理库存/合理库存 - MOC.md",
+    "供应链周会/供应链周会 - MOC.md",
+    "未命名.canvas",
+    "专题会议/~$$特殊订单跨部门流程图.~vsdx",
+    "专题会议/特殊订单跨部门流程图.vsdx",
+    "_工具/build_special_order_visio.py",
+    "_工具",
+    "供应链周会/2026-07-22.md",
+    "专题会议/合理库存",
+    "专题会议/专题会议 - MOC.md",
+    "专题会议",
+    "供应链周会/2026-06-24.md",
+    "供应链周会/2026-07-08.md",
+    "供应链周会/2026-07-01.md",
+    "供应链周会/2026-06-25.md",
+    "供应链周会/2026-06-22.md",
+    "供应链周会/{{date}}.md",
+    "欢迎.md",
+    "供应链流程图（二版）.canvas",
+    "部门/物流部.md",
+    "部门/采购部.md",
+    "预警追踪/预警追踪 - MOC.md",
+    "未命名 1.canvas"
+  ]
+}

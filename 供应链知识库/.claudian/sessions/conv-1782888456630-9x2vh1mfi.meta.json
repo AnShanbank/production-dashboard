@@ -1,0 +1,24 @@
+{
+  "id": "conv-1782888456630-9x2vh1mfi",
+  "providerId": "claude",
+  "title": "更新会议纪要参会人名单",
+  "titleGenerationStatus": "success",
+  "createdAt": 1782888456631,
+  "updatedAt": 1782888494994,
+  "lastResponseAt": 1782888494994,
+  "sessionId": "53bbbb96-4834-4577-aac7-1f5934bdde76",
+  "providerState": {
+    "providerSessionId": "53bbbb96-4834-4577-aac7-1f5934bdde76"
+  },
+  "currentNote": "供应链周会/2026-07-01.md",
+  "usage": {
+    "model": "haiku",
+    "inputTokens": 565,
+    "cacheCreationInputTokens": 0,
+    "cacheReadInputTokens": 27136,
+    "contextWindow": 200000,
+    "contextTokens": 27701,
+    "percentage": 14,
+    "contextWindowIsAuthoritative": true
+  }
+}

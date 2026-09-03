@@ -1,0 +1,23 @@
+{
+  "id": "conv-1782113656769-9orswf545",
+  "providerId": "claude",
+  "title": "Reorganize notes by folder settings",
+  "titleGenerationStatus": "success",
+  "createdAt": 1782113656774,
+  "updatedAt": 1782887032389,
+  "lastResponseAt": 1782887032389,
+  "sessionId": "26b13578-b2e1-4877-9ac1-670f4a4cf6c9",
+  "providerState": {
+    "providerSessionId": "26b13578-b2e1-4877-9ac1-670f4a4cf6c9"
+  },
+  "usage": {
+    "model": "haiku",
+    "inputTokens": 150,
+    "cacheCreationInputTokens": 0,
+    "cacheReadInputTokens": 119680,
+    "contextWindow": 200000,
+    "contextTokens": 119830,
+    "percentage": 60,
+    "contextWindowIsAuthoritative": true
+  }
+}

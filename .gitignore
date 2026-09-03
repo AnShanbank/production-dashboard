@@ -1,2 +1,56 @@
 node_modules/
 ~
+
+# OS / Office locks
+.DS_Store
+~$*
+Thumbs.db
+
+# Agent / one-off debug dumps
+.dbg/
+.dbg_check_mpc.js
+_制作调试/
+.workbuddy/
+.agents/
+
+# Build / export scratch
+output/
+导出/
+*.bak
+*.bak.*
+*.err
+*.log
+
+# Excel / runtime data sources (too large for git)
+1.数据源/
+2.测试数据源/
+
+# Local empty / temp artifacts
+ship_samples.db
+*.db
+output.json
+shared-store.json
+shared-store.meta.json
+.build-data.lock
+_test_*.txt
+_test_*.json
+_tmp_*
+__pycache__/
+*.pyc
+
+# Local secrets
+scripts/sap_accounts.env
+.env
+.env.*
+!.env.example
+!scripts/sap_accounts.example.env
+
+# Heavy media / offline artifacts
+*.m4a
+*.mp3
+*.mp4
+*.wav
+*.pptx
+*.ppt
+scripts/sap-recordings/**/.required_user
+scripts/sap-recordings/**/.required_session

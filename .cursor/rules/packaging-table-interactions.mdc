@@ -1,0 +1,26 @@
+---
+description: 统一包装及后续业务表格必须支持筛选、行展开明细，避免抽屉表头穿模
+alwaysApply: true
+---
+
+# 业务表格交互约定（统一包装起）
+
+之后在本项目做的业务表格（尤其统一包装、交货/销售相关明细），默认具备以下能力，不要做成「只展示数字」的静态表。
+
+## 必有能力
+
+1. **渠道筛选**：内贸 / 外贸（及全部）；口径优先用交货单「销售办公室描述」（国内*→内贸，国际*→外贸）。
+2. **销售组筛选**：按下拉或点选销售，与主表/抽屉筛选状态同步。
+3. **行可展开**：点击行打开右侧抽屉看下钻明细（产品→客户分布；销售→名下产品；KPI→列表），不要只有数字不可点。
+4. **抽屉内也可筛选**：抽屉顶部复用同一套渠道+销售组筛选，改筛选后列表与主表一起更新。
+
+## 防穿模（布局）
+
+- 抽屉内表格必须包在 `.table-wrap.pack-drawer-table-wrap`（或同等横向滚动容器）里。
+- 使用 `border-collapse: separate` + sticky 表头实心背景，避免表头与首行叠在一起（穿模）。
+- 单元格 `white-space: nowrap`，数字列右对齐；不要把表头/数据挤成两行叠字。
+
+## 实现参考
+
+- 前端：`js/view-packaging.js`（`buildPackFilterBarHtml` / `openPackKpiDrawer` / `openPackProductCustomerDrawer` / `openPackSalesDrawer`）
+- 后端维度：`packaging_unify.py` 的 `customers` / `sales_groups` / `trade`
