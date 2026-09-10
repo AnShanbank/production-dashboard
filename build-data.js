@@ -2,6 +2,7 @@
 const XLSX = require('xlsx');
 const fs = require('fs');
 const path = require('path');
+const sapProdMetrics = require('./scripts/sap-prod-metrics');
 
 const SRC = '1.数据源';
 /** 与统一包装相同：用《制造产品物料对照》把库存「大分子红/180黄」等粗分类换成正式品名 */
@@ -736,6 +737,199 @@ function applyManualDeptSupplement(baseDept, manualDept, manualFilePath) {
   }
   if (manualFilePath) baseDept.manualSupplementFileName = path.basename(manualFilePath);
 }
+
+function collectYieldSheetStages(filePath) {
+  const stages = new Set();
+  if (!filePath || !fs.existsSync(filePath)) return stages;
+  try {
+    const wb = XLSX.readFile(filePath);
+    const sheetName = wb.SheetNames.find(s => String(s).indexOf('产量') >= 0 && String(s).indexOf('日更') >= 0);
+    if (!sheetName) return stages;
+    const data = XLSX.utils.sheet_to_json(wb.Sheets[sheetName], { header: 1, defval: null });
+    for (let i = 1; i < data.length; i++) {
+      const st = sapProdMetrics.normalizeStage(data[i] && data[i][2]);
+      if (st) stages.add(st);
+    }
+  } catch (err) {
+    console.warn('  [WARN] 读取产量日更工段失败:', path.basename(filePath), err && err.message);
+  }
+  return stages;
+}
+
+function collectDeptStageSet(dept, yieldFiles) {
+  const stages = new Set();
+  (yieldFiles || []).forEach(f => {
+    collectYieldSheetStages(f).forEach(s => stages.add(s));
+  });
+  ((dept && dept.workshops) || []).forEach(w => {
+    const st = sapProdMetrics.normalizeStage(w && w.id);
+    if (st) stages.add(st);
+  });
+  ((dept && dept.monthlyPlan) || []).forEach(p => {
+    const st = sapProdMetrics.normalizeStage(p && p.workshop);
+    if (st) stages.add(st);
+  });
+  return stages;
+}
+
+function buildCodeToSeriesMap(dept1, dept2) {
+  const map = {};
+  function absorb(dept) {
+    ((dept && dept.monthlyPlan) || []).forEach(p => {
+      const code = sapProdMetrics.normalizeMaterialCode(p && p.code);
+      const cat = String((p && p.category) || '').trim();
+      if (code && cat && !map[code]) map[code] = cat;
+    });
+    ((dept && dept.workshops) || []).forEach(w => {
+      ((w && w.products) || []).forEach(p => {
+        const code = sapProdMetrics.normalizeMaterialCode(p && p.code);
+        const cat = String((p && p.category) || '').trim();
+        if (code && cat && !map[code]) map[code] = cat;
+      });
+    });
+  }
+  absorb(dept1);
+  absorb(dept2);
+  try {
+    if (fs.existsSync(MATERIAL_OVERVIEW_PATH)) {
+      const full = parseMaterialOverview(fs.readFileSync(MATERIAL_OVERVIEW_PATH, 'utf-8'));
+      Object.keys(full).forEach(code => {
+        if (!map[code] && full[code] && full[code].series) map[code] = full[code].series;
+      });
+    }
+  } catch (err) {
+    console.warn('  [WARN] 系列对照读取失败:', err && err.message);
+  }
+  return map;
+}
+
+function applySapMetricsToDept(dept, metrics, viewMonth) {
+  if (!dept || !metrics) return { excelDye: 0, sapDye: 0 };
+  if (!Array.isArray(dept.monthly) || dept.monthly.length < 12) {
+    dept.monthly = [];
+    for (let i = 1; i <= 12; i++) dept.monthly.push({ month: i, dye: 0, mix: 0, powder: 0, logistics: 0, sales: 0, actual: 0 });
+  }
+  const mi = (Number(viewMonth) || 1) - 1;
+  const excelDye = Number((dept.monthly[mi] || {}).dye) || 0;
+  for (let m = 1; m <= 12; m++) {
+    dept.monthly[m - 1].dye = Number(metrics.monthly[m]) || 0;
+  }
+  const byDate = {};
+  (dept.daily || []).forEach(d => {
+    if (d && d.date) byDate[d.date] = Object.assign({}, d);
+  });
+  Object.keys(metrics.daily || {}).forEach(serialKey => {
+    const date = Number(serialKey);
+    if (!(date > 0)) return;
+    if (!byDate[date]) {
+      byDate[date] = { date, sapIn: 0, actualIn: 0, planIn: 0, ship: 0, cumActual: 0, cumPlan: 0, diff: 0 };
+    }
+    byDate[date].sapIn = Number(metrics.daily[serialKey]) || 0;
+  });
+  dept.daily = Object.keys(byDate).map(Number).sort((a, b) => a - b).map(k => byDate[k]);
+
+  if (!Array.isArray(dept.workshops)) dept.workshops = [];
+  const monthMap = Object.assign({}, (metrics.byProduct && metrics.byProduct[viewMonth]) || {});
+  dept.workshops.forEach(w => {
+    const wid = sapProdMetrics.normalizeStage(w && w.id);
+    if (!wid) return;
+    (w.products || []).forEach(p => {
+      const code = sapProdMetrics.normalizeMaterialCode(p && p.code);
+      const key = wid + '|' + code;
+      if (Object.prototype.hasOwnProperty.call(monthMap, key)) {
+        p.sap = Number(monthMap[key]) || 0;
+        if (sapProdMetrics.isIntermediateMaterial({ code: p.code })) p.sapIntermediate = true;
+        delete monthMap[key];
+      } else if (code) {
+        p.sap = 0;
+      }
+    });
+  });
+  Object.keys(monthMap).forEach(key => {
+    const sap = Number(monthMap[key]) || 0;
+    if (Math.abs(sap) < 0.0001) return;
+    const parts = key.split('|');
+    const wid = parts[0];
+    const code = parts[1] || '';
+    let w = dept.workshops.find(x => sapProdMetrics.normalizeStage(x && x.id) === wid);
+    if (!w) {
+      w = {
+        id: wid,
+        planned: 0,
+        actual: 0,
+        sap: 0,
+        deviation: 0,
+        category: '',
+        zone: '',
+        reason: '',
+        products: [],
+        details: [],
+        categories: []
+      };
+      dept.workshops.push(w);
+    }
+    if (!w.products) w.products = [];
+    w.products.push({
+      code,
+      category: '',
+      planned: 0,
+      actual: 0,
+      sap,
+      sapFromChanliang: true,
+      sapIntermediate: sapProdMetrics.isIntermediateMaterial({ code }),
+      deviation: 0
+    });
+  });
+  dept.workshops.forEach(w => {
+    w.sap = round2((w.products || []).reduce((s, p) => s + (Number(p.sap) || 0), 0));
+  });
+  if ((metrics.seriesInbound || []).length) dept.seriesInbound = metrics.seriesInbound;
+  dept.sapChanliangFileName = metrics.fileName;
+  return { excelDye, sapDye: Number(metrics.monthly[viewMonth]) || 0 };
+}
+
+function overlayChanliangSap(dept1, dept2, options) {
+  const opts = options || {};
+  const filePath = sapProdMetrics.findLatestChanliangFile(SRC);
+  if (!filePath) {
+    console.warn('  [WARN] 未找到 CHANLIANG_*.XLSX，跳过 SAP 直出产量');
+    return null;
+  }
+  const parsed = sapProdMetrics.parseChanliangFile(filePath);
+  const stages1 = collectDeptStageSet(dept1, opts.dept1YieldFiles);
+  const stages2 = collectDeptStageSet(dept2, opts.dept2YieldFiles);
+  const split = sapProdMetrics.splitByDeptStages(parsed, stages1, stages2);
+  const codeToSeries = buildCodeToSeriesMap(dept1, dept2);
+  const m1 = sapProdMetrics.buildDeptMetrics(split.dept1, codeToSeries);
+  const m2 = sapProdMetrics.buildDeptMetrics(split.dept2, codeToSeries, split.skipped);
+  m1.fileName = parsed.fileName;
+  m2.fileName = parsed.fileName;
+  const viewMonth = Number(opts.currentMonth) || 0;
+  const c1 = applySapMetricsToDept(dept1, m1, viewMonth);
+  const c2 = applySapMetricsToDept(dept2, m2, viewMonth);
+  function kpiVsAll(metrics, month) {
+    const kpi = Number(metrics.monthly[month]) || 0;
+    const all = Number((metrics.monthlyAll || {})[month]) || 0;
+    return { kpi, all, inter: sapProdMetrics.round2(all - kpi) };
+  }
+  console.log('\n=== CHANLIANG SAP 直出产量 ===');
+  console.log('  文件:', parsed.fileName, '明细行:', parsed.rows.length);
+  console.log('  工段白名单 一部:', stages1.size, '二部:', stages2.size);
+  console.log('  一部命中行:', m1.rowCount, '(成品KPI', m1.kpiRowCount + ')', '| 二部命中行:', m2.rowCount, '(成品KPI', m2.kpiRowCount + ')');
+  if (viewMonth) {
+    const v1 = kpiVsAll(m1, viewMonth);
+    const v2 = kpiVsAll(m2, viewMonth);
+    console.log('  看板查看月:', viewMonth, '（总览 dye=成品口径，中间体仅工段明细）');
+    console.log('  一部 ' + viewMonth + '月 SAP: Excel', c1.excelDye, 't → 成品', v1.kpi, 't（含中间体', v1.all, 't，中间体', v1.inter, 't）');
+    console.log('  二部 ' + viewMonth + '月 SAP: Excel', c2.excelDye, 't → 成品', v2.kpi, 't（含中间体', v2.all, 't，中间体', v2.inter, 't）');
+  }
+  const skippedTop = (m2.skippedByStage || []).slice().sort((a, b) => b.tons - a.tons).slice(0, 8);
+  if (m2.skippedTons > 0.001) {
+    console.log('  未入一部/二部工段白名单:', m2.skippedTons, 't', skippedTop.map(x => x.stage + '=' + x.tons).join(', '));
+  }
+  return { fileName: parsed.fileName, dept1: m1, dept2: m2 };
+}
+
 function detectLatestMonthFromDept(dept){
   const daily = (dept && dept.daily) || [];
   for (let i = daily.length - 1; i >= 0; i--) {
@@ -2709,21 +2903,61 @@ function parseRawMaterialStockFile(filePath) {
   const wb = XLSX.readFile(filePath);
   const sheet = wb.SheetNames[0];
   const rows = XLSX.utils.sheet_to_json(wb.Sheets[sheet], { header: 1, defval: null });
-  const aggregateMap = aggregateMaterialRows(rows, {
+  // 原料监控库位：与 sap_export.ZMMR001_Z100_LGORTS / 安全库存表「原料库存」列一致
+  const monitorLgorts = new Set(['1101', '1102', '1103', '1104', '1105', '1201', '1302', '1303', '2101', '8301', '8302']);
+  const header = (rows[0] || []).map(v => String(v == null ? '' : v).trim());
+  const col = (names) => {
+    for (const n of names) {
+      const i = header.findIndex(h => h === n || h.indexOf(n) >= 0);
+      if (i >= 0) return i;
+    }
+    return -1;
+  };
+  // 兼容旧「原料.xlsx」固定列，以及 YUANLIAO_Z100_* / ZMMR001 导出
+  const materialCodeCol = col(['物料编码']) >= 0 ? col(['物料编码']) : 0;
+  const nameCol = col(['物料描述']) >= 0 ? col(['物料描述']) : 1;
+  const locationCol = col(['库位', '库存地点']) >= 0 ? col(['库位', '库存地点']) : 5;
+  const availableCol = col(['可用数量', '非限制库存']) >= 0 ? col(['可用数量', '非限制库存']) : 6;
+  const totalCol = col(['库存总计', '非限制库存合计']) >= 0 ? col(['库存总计', '非限制库存合计']) : 7;
+  const unitCol = col(['单位']) >= 0 ? col(['单位']) : 10;
+  const oldCodeCol = col(['旧物料号']) >= 0 ? col(['旧物料号']) : 19;
+  const plantCol = col(['工厂']) >= 0 ? col(['工厂']) : 27;
+  const evalCol = col(['评估类']);
+  const supplierCol = col(['供应商']) >= 0 ? col(['供应商']) : 103;
+  const priceCol = col(['单价', '移动平均价']) >= 0 ? col(['单价', '移动平均价']) : 44;
+  const safeStockCol = col(['安全库存']) >= 0 ? col(['安全库存']) : 46;
+  const minSafeStockCol = col(['最小安全库存']) >= 0 ? col(['最小安全库存']) : 47;
+  const leadTimeCol = col(['采购提前期', '采购天数']) >= 0 ? col(['采购提前期', '采购天数']) : 49;
+
+  const isZ100Export = /YUANLIAO_Z100|Z100/i.test(path.basename(filePath));
+  const filtered = [];
+  for (let i = 1; i < rows.length; i++) {
+    const row = rows[i] || [];
+    const loc = String(row[locationCol] == null ? '' : row[locationCol]).trim();
+    if (monitorLgorts.size && loc && !monitorLgorts.has(loc)) continue;
+    if (evalCol >= 0) {
+      const bklas = String(row[evalCol] == null ? '' : row[evalCol]).trim().toUpperCase();
+      if (bklas && bklas !== 'Z100') continue;
+    } else if (isZ100Export) {
+      // 文件名已标明 Z100
+    }
+    filtered.push(row);
+  }
+  const aggregateMap = aggregateMaterialRows([header].concat(filtered), {
     startRow: 1,
-    materialCodeCol: 0,
-    nameCol: 1,
-    locationCol: 5,
-    availableCol: 6,
-    totalCol: 7,
-    unitCol: 10,
-    oldCodeCol: 19,
-    plantCol: 27,
-    supplierCol: 103,
-    priceCol: 44,
-    safeStockCol: 46,
-    minSafeStockCol: 47,
-    leadTimeCol: 49
+    materialCodeCol,
+    nameCol,
+    locationCol,
+    availableCol,
+    totalCol,
+    unitCol,
+    oldCodeCol,
+    plantCol,
+    supplierCol,
+    priceCol,
+    safeStockCol,
+    minSafeStockCol,
+    leadTimeCol
   });
   const items = Array.from(aggregateMap.values()).map(finalizeMaterialAccumulator);
   const map = new Map(items.map(item => [item.key, item]));
@@ -2733,7 +2967,118 @@ function parseRawMaterialStockFile(filePath) {
     sheetName: sheet,
     itemCount: items.length,
     items,
-    map
+    map,
+    monitorLgorts: Array.from(monitorLgorts)
+  };
+}
+function parseRawMaterialSafeStockFile(filePath) {
+  const wb = XLSX.readFile(filePath);
+  const sheet = wb.SheetNames[0];
+  const rows = XLSX.utils.sheet_to_json(wb.Sheets[sheet], { header: 1, defval: null });
+  const items = [];
+  const map = new Map();
+  const lgorts = new Set();
+  // Sheet1「原料库存」列：监控库位清单；右侧「旧物料编码 + N月需求/采购计划」为采购跟进
+  let monthFollow = null;
+  for (let si = 1; si < wb.SheetNames.length; si++) {
+    const locRows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[si]], { header: 1, defval: null });
+    for (let i = 1; i < locRows.length; i++) {
+      const v = locRows[i] && locRows[i][4];
+      if (v != null && String(v).trim()) lgorts.add(String(v).trim());
+    }
+    if (!monthFollow) {
+      monthFollow = parseRawMonthFollowSheetRows(locRows, path.basename(filePath));
+    }
+  }
+  // 若跟进列写在首表也尝试解析
+  if (!monthFollow) monthFollow = parseRawMonthFollowSheetRows(rows, path.basename(filePath));
+  for (let i = 1; i < rows.length; i++) {
+    const row = rows[i] || [];
+    const key = normalizeMaterialKey(row[0], '');
+    if (!key || isRawMaterialSummaryKey(key)) continue;
+    const leadRaw = row[1];
+    let purchaseLeadDays = 0;
+    if (typeof leadRaw === 'number') purchaseLeadDays = leadRaw;
+    else {
+      const m = String(leadRaw || '').match(/(\d+(?:\.\d+)?)/);
+      purchaseLeadDays = m ? Number(m[1]) : 0;
+    }
+    const item = {
+      key,
+      purchaseLeadDays: round2(purchaseLeadDays),
+      supplier: String(row[2] || '').replace(/\s+/g, ' ').trim(),
+      minOrderKg: round2(row[3]),
+      minOrder: kgToTon(row[3]),
+      yearDemandKg: round2(row[4]),
+      yearDemand: kgToTon(row[4]),
+      monthDemandKg: round2(row[5]),
+      monthDemand: kgToTon(row[5]),
+      safeStockKg: round2(row[6]),
+      safeStock: kgToTon(row[6]),
+      price: round2(row[7]),
+      oilLinked: /是|Y|YES/i.test(String(row[8] || '').trim()),
+      exclusive: /是|Y|YES/i.test(String(row[9] || '').trim()),
+      packaging: String(row[10] || '').replace(/\s+/g, ' ').trim(),
+      spec: String(row[12] || '').replace(/\s+/g, ' ').trim(),
+      storagePlace: String(row[13] || '').replace(/\s+/g, ' ').trim(),
+      remark: String(row[14] || '').replace(/\s+/g, ' ').trim()
+    };
+    items.push(item);
+    map.set(key, item);
+  }
+  return {
+    loaded: true,
+    fileName: path.basename(filePath),
+    sheetName: sheet,
+    itemCount: items.length,
+    items,
+    map,
+    monitorLgorts: Array.from(lgorts),
+    monthFollow: monthFollow || null
+  };
+}
+
+/** Sheet1：旧物料编码 + N月需求 + N月采购计划（数值已是吨） */
+function parseRawMonthFollowSheetRows(rows, fileName) {
+  if (!rows || !rows.length) return null;
+  const header = (rows[0] || []).map(v => String(v == null ? '' : v).replace(/\s+/g, ' ').trim());
+  let codeCol = -1;
+  let demandCol = -1;
+  let planCol = -1;
+  let month = 0;
+  header.forEach((h, i) => {
+    if (/旧物料编码/.test(h)) codeCol = i;
+    const dm = h.match(/(\d{1,2})\s*月(?:份)?\s*需求/);
+    if (dm) {
+      demandCol = i;
+      month = Number(dm[1]) || month;
+    }
+    const pm = h.match(/(\d{1,2})\s*月(?:份)?\s*采购计划/);
+    if (pm) {
+      planCol = i;
+      month = Number(pm[1]) || month;
+    }
+  });
+  if (codeCol < 0 || demandCol < 0 || planCol < 0 || !month) return null;
+  const items = {};
+  let count = 0;
+  for (let i = 1; i < rows.length; i++) {
+    const row = rows[i] || [];
+    const key = normalizeMaterialKey(row[codeCol], '');
+    if (!key || isRawMaterialSummaryKey(key)) continue;
+    items[key] = {
+      demand: round2(row[demandCol]),
+      purchasePlan: round2(row[planCol])
+    };
+    count += 1;
+  }
+  if (!count) return null;
+  return {
+    month,
+    fileName: fileName || '',
+    itemCount: count,
+    items,
+    updatedAt: new Date().toISOString()
   };
 }
 function parseRawMaterialReportFile(filePath) {
@@ -2805,29 +3150,44 @@ function parseRawMaterialPlanFile(filePath) {
   };
 }
 function deriveProcurementStatus(item) {
-  const compareGap = Number(item.compareGap || 0);
   const safeGap = item.safeGap == null ? null : Number(item.safeGap || 0);
-  if (item.planMatched && compareGap < 0) return '缺口';
+  const compareGap = Number(item.compareGap || 0);
+  // 原料监控优先看安全库存；采购计划缺口降为次级
   if (safeGap != null && safeGap < 0) return '低于安全库存';
+  if (item.planMatched && compareGap < 0) return '缺口';
   if (item.planMatched && compareGap > 0) return '超储';
+  if (item.constraintMatched && Number(item.safeStockKg || 0) === 0) return '不备安全库存';
   return '正常';
 }
-function buildRawMaterialData(stockFile, reportFile, planFile) {
+function buildRawMaterialData(stockFile, reportFile, planFile, safeStockFile) {
   const stock = stockFile ? parseRawMaterialStockFile(stockFile) : { loaded: false, fileName: '', items: [], map: new Map() };
   const report = reportFile ? parseRawMaterialReportFile(reportFile) : { loaded: false, fileName: '', items: [], map: new Map() };
   const plan = planFile ? parseRawMaterialPlanFile(planFile) : { loaded: false, fileName: '', month: 0, items: [], map: new Map() };
+  const constraint = safeStockFile ? parseRawMaterialSafeStockFile(safeStockFile) : { loaded: false, fileName: '', items: [], map: new Map(), monitorLgorts: [] };
 
-  const allKeys = new Set([
-    ...Array.from(stock.map.keys()),
-    ...Array.from(report.map.keys()),
-    ...Array.from(plan.map.keys())
-  ]);
+  // 有安全库存约束表时，以其为监控主清单；否则退回旧「库存∪计划」并集
+  const allKeys = new Set(
+    constraint.loaded
+      ? Array.from(constraint.map.keys())
+      : [
+          ...Array.from(stock.map.keys()),
+          ...Array.from(report.map.keys()),
+          ...Array.from(plan.map.keys())
+        ]
+  );
+  if (constraint.loaded) {
+    // 仍把仅出现在库存里、约束表没有的料附上（便于发现新料）
+    Array.from(stock.map.keys()).forEach(k => allKeys.add(k));
+  }
+
   const items = Array.from(allKeys).map(key => {
     const stockItem = stock.map.get(key) || null;
     const reportItem = report.map.get(key) || null;
     const planItem = plan.map.get(key) || null;
+    const cItem = constraint.map.get(key) || null;
     const live = stockItem || reportItem || { availableKg: 0, totalKg: 0, available: 0, total: 0, name: key, price: 0, purchaseLeadDays: 0, materialCodes: [], plants: [], locations: [], suppliers: [], units: [] };
     const safeStockKg = Math.max(
+      Number(cItem && cItem.safeStockKg) || 0,
       Number(planItem && planItem.safeStockKg) || 0,
       Number(stockItem && stockItem.safeStockKg) || 0,
       Number(reportItem && reportItem.safeStockKg) || 0
@@ -2842,14 +3202,15 @@ function buildRawMaterialData(stockFile, reportFile, planFile) {
       compareStatus = 'only_report';
     }
     const compareGapKg = planItem ? round2((live.availableKg || 0) - (planItem.planInventoryKg || 0)) : null;
-    const safeGapKg = safeStockKg > 0 ? round2((live.availableKg || 0) - safeStockKg) : null;
+    const safeGapKg = (cItem || safeStockKg > 0) ? round2((live.availableKg || 0) - safeStockKg) : null;
     const diffAvailableKg = (stockItem && reportItem) ? round2((stockItem.availableKg || 0) - (reportItem.availableKg || 0)) : null;
     const diffTotalKg = (stockItem && reportItem) ? round2((stockItem.totalKg || 0) - (reportItem.totalKg || 0)) : null;
+    const nameFromStock = live.name && live.name !== key ? live.name : '';
     const item = {
       key,
       materialCode: live.materialCode || key,
       materialCodes: live.materialCodes || [],
-      name: live.name || key,
+      name: nameFromStock || key,
       availableKg: round2(live.availableKg || 0),
       totalKg: round2(live.totalKg || 0),
       available: kgToTon(live.availableKg || 0),
@@ -2859,17 +3220,27 @@ function buildRawMaterialData(stockFile, reportFile, planFile) {
       safeStock,
       planInventoryKg: round2(planItem && planItem.planInventoryKg),
       planInventory: kgToTon(planItem && planItem.planInventoryKg),
-      needKg: round2(planItem && planItem.needKg),
-      need: kgToTon(planItem && planItem.needKg),
+      needKg: round2((cItem && cItem.monthDemandKg) || (planItem && planItem.needKg)),
+      need: kgToTon((cItem && cItem.monthDemandKg) || (planItem && planItem.needKg)),
+      yearDemandKg: round2(cItem && cItem.yearDemandKg),
+      yearDemand: kgToTon(cItem && cItem.yearDemandKg),
       formulaKg: round2(planItem && planItem.formulaKg),
       formula: kgToTon(planItem && planItem.formulaKg),
       purchasePlan: round2(planItem && planItem.purchasePlan),
-      price: round2(live.price || 0),
-      purchaseLeadDays: round2(live.purchaseLeadDays || 0),
+      price: round2((cItem && cItem.price) || live.price || 0),
+      purchaseLeadDays: round2((cItem && cItem.purchaseLeadDays) || live.purchaseLeadDays || 0),
       plants: live.plants || [],
       locations: live.locations || [],
-      suppliers: live.suppliers || [],
+      suppliers: cItem && cItem.supplier ? [cItem.supplier] : (live.suppliers || []),
+      exclusive: !!(cItem && cItem.exclusive),
+      oilLinked: !!(cItem && cItem.oilLinked),
+      packaging: (cItem && cItem.packaging) || '',
+      spec: (cItem && cItem.spec) || '',
+      storagePlace: (cItem && cItem.storagePlace) || '',
+      minOrderKg: round2(cItem && cItem.minOrderKg),
+      minOrder: kgToTon(cItem && cItem.minOrderKg),
       planMatched: !!planItem,
+      constraintMatched: !!cItem,
       compareStatus,
       diffAvailableKg,
       diffAvailable: kgToTon(diffAvailableKg),
@@ -2883,13 +3254,13 @@ function buildRawMaterialData(stockFile, reportFile, planFile) {
       compareGap: kgToTon(compareGapKg),
       safeGapKg,
       safeGap: kgToTon(safeGapKg),
-      remark: String((planItem && planItem.remark) || '').trim()
+      remark: String((cItem && cItem.remark) || (planItem && planItem.remark) || '').trim()
     };
     item.status = deriveProcurementStatus(item);
     return item;
   }).sort((a, b) => {
-    const riskA = (a.compareGap != null && a.compareGap < 0 ? 100000 : 0) + Math.abs(Number(a.compareGap || 0)) + Math.abs(Number(a.diffAvailable || 0));
-    const riskB = (b.compareGap != null && b.compareGap < 0 ? 100000 : 0) + Math.abs(Number(b.compareGap || 0)) + Math.abs(Number(b.diffAvailable || 0));
+    const riskA = (a.safeGap != null && a.safeGap < 0 ? 200000 : 0) + (a.exclusive && a.safeGap != null && a.safeGap < 0 ? 50000 : 0) + (a.compareGap != null && a.compareGap < 0 ? 10000 : 0) + Math.abs(Number(a.safeGap || 0)) + Math.abs(Number(a.compareGap || 0));
+    const riskB = (b.safeGap != null && b.safeGap < 0 ? 200000 : 0) + (b.exclusive && b.safeGap != null && b.safeGap < 0 ? 50000 : 0) + (b.compareGap != null && b.compareGap < 0 ? 10000 : 0) + Math.abs(Number(b.safeGap || 0)) + Math.abs(Number(b.compareGap || 0));
     return riskB - riskA;
   });
 
@@ -2898,9 +3269,21 @@ function buildRawMaterialData(stockFile, reportFile, planFile) {
     totalPlanInventory: round2(items.reduce((s, item) => s + (Number(item.planInventory) || 0), 0)),
     totalNeed: round2(items.reduce((s, item) => s + (Number(item.need) || 0), 0)),
     totalPurchasePlan: round2(items.reduce((s, item) => s + (Number(item.purchasePlan) || 0), 0)),
+    totalSafeStock: round2(items.reduce((s, item) => s + (Number(item.safeStock) || 0), 0)),
     matchedPlanCount: items.filter(item => item.planMatched).length,
+    constraintCount: items.filter(item => item.constraintMatched).length,
     shortageCount: items.filter(item => item.planMatched && Number(item.compareGap || 0) < 0).length,
     safeRiskCount: items.filter(item => item.safeGap != null && Number(item.safeGap || 0) < 0).length,
+    exclusiveRiskCount: items.filter(item => item.exclusive && item.safeGap != null && Number(item.safeGap || 0) < 0).length,
+    exclusiveCount: items.filter(item => item.exclusive).length,
+    zeroSafeCount: items.filter(item => item.constraintMatched && Number(item.safeStockKg || 0) === 0).length,
+    watchedCount: items.filter(item => item.constraintMatched && Number(item.safeStockKg || 0) > 0).length,
+    safeOkCount: items.filter(item => item.constraintMatched && Number(item.safeStockKg || 0) > 0 && !(item.safeGap != null && Number(item.safeGap) < 0)).length,
+    coverPct: (() => {
+      const watched = items.filter(item => item.constraintMatched && Number(item.safeStockKg || 0) > 0).length;
+      const ok = items.filter(item => item.constraintMatched && Number(item.safeStockKg || 0) > 0 && !(item.safeGap != null && Number(item.safeGap) < 0)).length;
+      return watched ? round2(ok / watched * 100) : null;
+    })(),
     overStockCount: items.filter(item => item.planMatched && Number(item.compareGap || 0) > 0).length,
     compareExactCount: report.loaded ? items.filter(item => item.compareStatus === 'exact').length : 0,
     compareDiffCount: report.loaded ? items.filter(item => item.compareStatus === 'diff').length : 0,
@@ -2909,11 +3292,26 @@ function buildRawMaterialData(stockFile, reportFile, planFile) {
   };
 
   return {
-    loaded: stock.loaded || report.loaded || plan.loaded,
+    loaded: stock.loaded || report.loaded || plan.loaded || constraint.loaded,
     stockFileName: stock.fileName,
     reportFileName: report.fileName,
     planFileName: plan.fileName,
+    safeStockFileName: constraint.fileName || '',
     planMonth: plan.month || 0,
+    monitorLgorts: (constraint.monitorLgorts && constraint.monitorLgorts.length) ? constraint.monitorLgorts : (stock.monitorLgorts || []),
+    followByMonth: (function(){
+      const pack = constraint.monthFollow;
+      if (!pack || !pack.month) return {};
+      const out = {};
+      out[String(pack.month)] = {
+        month: pack.month,
+        fileName: pack.fileName || constraint.fileName || '',
+        updatedAt: pack.updatedAt || '',
+        itemCount: pack.itemCount || Object.keys(pack.items || {}).length,
+        items: pack.items || {}
+      };
+      return out;
+    })(),
     summary,
     items
   };
@@ -3222,16 +3620,15 @@ function parseStagnantFile(filePath) {
 }
 
 // ============================================================
-// 染颜料关键中间体（AABI / AMBI / 邻苯二腈）
-// 库存：AABI_Z100_*（Z100，缺则回退采购数据/原料.xlsx 的 AX0900/AX0903）
+// 染颜料关键中间体（AABI / BI / AMBI / 邻苯二腈）
+// 库存：AABI_*（评估类*，含七彩/新利/天正；缺则回退 AABI_Z100_+AABI_Z500_ 或采购数据/原料.xlsx）
 //       ZHONGJT_*（Z300：MAX0900 / MZ90330 / MZ30012/MZ30010）
-//       AABI_Z500_*（天正生产量）
 // 入库：CHANLIANG_INTER_*（工厂 1010~1040 的中间体入库，不回退日常 CHANLIANG）
 // ============================================================
-const KEY_INTER_KEYS = ['AX0900', 'AX0903', 'MAX0900', 'MZ90330', 'MZ30012', 'MZ30010'];
+const KEY_INTER_KEYS = ['AX0900', 'AX0903', 'AXH6401', 'MAX0900', 'MZ90330', 'MZ30012', 'MZ30010'];
 
 function emptyKeyInterBucket() {
-  return { stock: 0, avail: 0, qi: 0, freeze: 0, inbound: 0, rows: 0, plants: {}, xinliStock: 0, tianzhengStock: 0, tianzhengPlants: {} };
+  return { stock: 0, avail: 0, qi: 0, freeze: 0, inbound: 0, rows: 0, plants: {}, xinliStock: 0, tianzhengStock: 0, tianzhengPlants: {}, hydroStock: 0 };
 }
 
 function classifyKeyInter(matnr, oldCode, desc) {
@@ -3240,6 +3637,7 @@ function classifyKeyInter(matnr, oldCode, desc) {
   const d = String(desc || '').toUpperCase();
   if (mat === '1200000000880' || old === 'AX0900') return 'AX0900';
   if (mat === '1200000000886' || old === 'AX0903') return 'AX0903';
+  if (mat === '2200000040520' || old === 'AXH6401') return 'AXH6401';
   if (mat === '1200000000885' || old === 'MAX0900') return 'MAX0900';
   if (mat === '1200000020720' || mat === '1200000020721' || old === 'MZ90330') return 'MZ90330';
   if (mat === '2100000020110' || old === 'MZ30012') return 'MZ30012';
@@ -3280,6 +3678,10 @@ function isTianzhengText() {
 function isXinliPlant(plant) {
   const p = String(plant || '').trim();
   return p === '1899' || /^18\d{2}$/.test(p);
+}
+/** 天正外厂（AABI 统一导出里 Z500 行：工厂 1400 / 库位描述含天正） */
+function isTianzhengPlant(plant) {
+  return String(plant || '').trim() === '1400';
 }
 /** 6 开头库位为车间线边仓，明细保留、表内统计不计入 */
 function isWorkshopLoc(loc) {
@@ -3324,7 +3726,8 @@ function accumulateKeyInterStock(rows, buckets, extra) {
     const vendor = String(iVendor >= 0 ? row[iVendor] : (iVendor2 >= 0 ? row[iVendor2] : '')).trim();
     const workshop = isWorkshopLoc(loc);
     const pk = (plant || '-') + '/' + (loc || '-');
-    if (extra.asTianzheng) {
+    const tianzheng = !!(extra.asTianzheng || isTianzhengText(vendor, locDesc, extra.hint) || isTianzhengPlant(plant));
+    if (tianzheng) {
       if (!workshop) b.tianzhengStock = roundTon(b.tianzhengStock + stock);
       b.rows += 1;
       if (!b.tianzhengPlants[pk]) b.tianzhengPlants[pk] = { plant: plant, loc: loc, locDesc: locDesc, stock: 0, avail: 0, workshop: workshop };
@@ -3343,20 +3746,20 @@ function accumulateKeyInterStock(rows, buckets, extra) {
       if (workshop) b.plants[pk].workshop = true;
       continue;
     }
+    const hydro = /加氢/.test(locDesc);
     if (!workshop) {
       b.stock = roundTon(b.stock + stock);
       b.avail = roundTon(b.avail + avail);
       b.qi = roundTon(b.qi + qi);
       b.freeze = roundTon(b.freeze + fr);
-      if (isTianzhengText(vendor, locDesc, extra.hint)) {
-        b.tianzhengStock = roundTon(b.tianzhengStock + stock);
-      }
+      if (hydro) b.hydroStock = roundTon((b.hydroStock || 0) + stock);
     }
     b.rows += 1;
-    if (!b.plants[pk]) b.plants[pk] = { plant: plant, loc: loc, locDesc: locDesc, stock: 0, avail: 0, workshop: workshop };
+    if (!b.plants[pk]) b.plants[pk] = { plant: plant, loc: loc, locDesc: locDesc, stock: 0, avail: 0, workshop: workshop, hydro: hydro };
     b.plants[pk].stock = roundTon(b.plants[pk].stock + stock);
     b.plants[pk].avail = roundTon(b.plants[pk].avail + avail);
     if (workshop) b.plants[pk].workshop = true;
+    if (hydro) b.plants[pk].hydro = true;
   }
 }
 
@@ -3426,7 +3829,7 @@ function collectKeyInterHistory() {
     const mm = String(rank || 0).padStart(4, '0');
     const label = mm.slice(0, 2) + '-' + mm.slice(2);
     if (!byRank[rank]) {
-      byRank[rank] = { date: label, AX0900: null, AX0903: null, MZ90330: null, phthal: null };
+      byRank[rank] = { date: label, AX0900: null, AX0903: null, AXH6401: null, MZ90330: null, phthal: null };
     }
     return byRank[rank];
   }
@@ -3438,13 +3841,25 @@ function collectKeyInterHistory() {
     row.MZ90330 = items.MZ90330.stock;
     row.phthal = roundTon((items.MZ30012.stock || 0) + (items.MZ30010.stock || 0));
   });
-  listSapExportMatches(name => /^AABI_Z100_/i.test(name), 20).forEach(f => {
+  // 历史：旧 AABI_Z100_ 补 AX0900/AX0903 多日走势；新统一 AABI_ 覆盖同日并带 AXH6401
+  const aabiLegacy = listSapExportMatches(name => /^AABI_Z100_/i.test(name), 20);
+  const aabiUnified = listSapExportMatches(name => /^AABI_\d{4}/i.test(name) && !/^AABI_Z/i.test(name), 20);
+  aabiLegacy.forEach(f => {
     const items = {};
     KEY_INTER_KEYS.forEach(k => { items[k] = emptyKeyInterBucket(); });
     accumulateKeyInterStock(readFirstSheetRows(f.fullPath), items, { keys: ['AX0900', 'AX0903'] });
     const row = ensure(f.rank);
     row.AX0900 = items.AX0900.stock;
     row.AX0903 = items.AX0903.stock;
+  });
+  aabiUnified.forEach(f => {
+    const items = {};
+    KEY_INTER_KEYS.forEach(k => { items[k] = emptyKeyInterBucket(); });
+    accumulateKeyInterStock(readFirstSheetRows(f.fullPath), items, { keys: ['AX0900', 'AX0903', 'AXH6401'] });
+    const row = ensure(f.rank);
+    row.AX0900 = items.AX0900.stock;
+    row.AX0903 = items.AX0903.stock;
+    row.AXH6401 = items.AXH6401.stock;
   });
   return Object.keys(byRank).map(Number).sort((a, b) => a - b).map(k => byRank[k]);
 }
@@ -3485,6 +3900,20 @@ function parseMonthColsFromHeader(row) {
 }
 
 /** 解析《26年AABI、BI排产需求》— 需求方 / 天正排产 / 年度额度 */
+
+/** 各月计划产量（吨）— 人工确认；缺口/填报表共用 */
+const KI_MONTH_PLANS = {
+  8: { hydroAmbi: 35, hydroAmbiEstimate: 24, phthal: 90 },
+  // 9月：MZ30010 80 / MZ30012 24 / AMBI 40 / 加氢BI 20 / 加氢AABI 15
+  9: {
+    hydroAabi: 15,
+    hydroBi: 20,
+    hydroAmbi: 40,
+    phthal12: 24,
+    phthal10: 80,
+    phthal: 104
+  }
+};
 function parseAabiDemandPlan(filePath) {
   if (!filePath || !fs.existsSync(filePath)) return null;
   const wb = XLSX.readFile(filePath);
@@ -3554,13 +3983,14 @@ function parseAabiDemandPlan(filePath) {
   };
 }
 
-/** 天正 AABI 供应端：年度额度 − 已完成 + 库存 vs 排产需求 → 缺口 */
+/** 天正 + 加氢 AABI 供应端：剩余额度 + 干/潮库存 + 剩余月加氢计划 vs 排产需求 → 缺口 */
 function buildAabiSupplyGap(demandPlan, keyInterTable, options) {
   options = options || {};
   if (!demandPlan) return { loaded: false };
   const table = keyInterTable || {};
   const asOfMonth = Number(options.asOfMonth) || 7;
   const annualQuota = demandPlan.annualQuota || 2392;
+  const monthPlans = options.monthPlans || KI_MONTH_PLANS;
 
   let ytdProduced = null;
   if (demandPlan.tzProduction && demandPlan.tzProduction.monthly) {
@@ -3578,7 +4008,9 @@ function buildAabiSupplyGap(demandPlan, keyInterTable, options) {
 
   const anshanStock = roundTon((table.aabiStockAx0900 || 0) + (table.aabiStockAx0903 || 0));
   const tzStock = roundTon((table.aabiTianzhengAx0900 || 0) + (table.aabiTianzhengAx0903 || 0));
-  const inventoryTotal = roundTon(anshanStock + tzStock);
+  const max0900Stock = roundTon(table.max0900Stock || 0);
+  const dryInv = roundTon(anshanStock + tzStock);
+  const inventoryTotal = roundTon(dryInv + max0900Stock);
 
   const qicaiCustomers = (demandPlan.demandCustomers || []).filter(c => c.name === '七彩');
   const monthlyDemandQicai = {};
@@ -3586,23 +4018,34 @@ function buildAabiSupplyGap(demandPlan, keyInterTable, options) {
     monthlyDemandQicai[m] = roundTon(qicaiCustomers.reduce((s, c) => s + (c.monthly[m] || 0), 0));
   }
 
+  function hydroAabiPlanForMonth(m) {
+    const manual = monthPlans[m] || monthPlans[String(m)];
+    if (manual && manual.hydroAabi != null && manual.hydroAabi !== '') return Number(manual.hydroAabi) || 0;
+    return (demandPlan.hydroProduction && demandPlan.hydroProduction.monthly[m]) || 0;
+  }
+
   const fromMonth = Math.min(Math.max(asOfMonth + 1, 1), 12);
   let remainingDemand = 0;
+  let hydroRemainingPlan = 0;
   const monthlyBalance = [];
-  let cumulativeGap = 0;
+  // 累计差与预计缺口同口径：期初=库存+剩余额度，每月 +加氢计划 −需求（天正排产已含在剩余额度内，不重复加）
+  // 月缺口=当月排产(天正+加氢)−需求，负=缺
+  let cumulativeGap = roundTon(inventoryTotal + remainingQuota);
   for (let m = fromMonth; m <= 12; m++) {
     const demand = monthlyDemandQicai[m] || 0;
     const tzSupply = (demandPlan.tzProduction && demandPlan.tzProduction.monthly[m]) || 0;
-    const hydroSupply = (demandPlan.hydroProduction && demandPlan.hydroProduction.monthly[m]) || 0;
+    const hydroSupply = hydroAabiPlanForMonth(m);
     const supply = roundTon(tzSupply + hydroSupply);
     remainingDemand = roundTon(remainingDemand + demand);
-    const monthGap = roundTon(demand - supply);
-    cumulativeGap = roundTon(cumulativeGap + monthGap);
+    hydroRemainingPlan = roundTon(hydroRemainingPlan + hydroSupply);
+    const monthGap = roundTon(supply - demand);
+    cumulativeGap = roundTon(cumulativeGap + hydroSupply - demand);
     monthlyBalance.push({ month: m, demand, tzSupply, hydroSupply, supply, gap: monthGap, cumulativeGap });
   }
   remainingDemand = roundTon(remainingDemand);
 
-  const totalAvailable = roundTon(remainingQuota + inventoryTotal);
+  // 可供 = 天正剩余额度 + 干品库存(七彩+天正) + MAX0900潮品库存 + 剩余月加氢AABI计划
+  const totalAvailable = roundTon(remainingQuota + inventoryTotal + hydroRemainingPlan);
   const gap = roundTon(totalAvailable - remainingDemand);
   const coverRate = remainingDemand > 0 ? roundTon(Math.min(100, totalAvailable / remainingDemand * 100)) : 100;
 
@@ -3623,12 +4066,15 @@ function buildAabiSupplyGap(demandPlan, keyInterTable, options) {
       ytdProduced,
       remainingQuota,
       quotaRate,
-      source: '天正'
+      hydroRemainingPlan,
+      source: '天正+加氢'
     },
     inventory: {
       qicai: anshanStock,
       anshan: anshanStock,
       tianzheng: tzStock,
+      max0900: max0900Stock,
+      dry: dryInv,
       total: inventoryTotal
     },
     demand: {
@@ -3652,23 +4098,25 @@ function buildKeyIntermediates(aabiFile, z300File, inboundFile, rawFallbackFile,
   const items = {};
   KEY_INTER_KEYS.forEach(k => { items[k] = emptyKeyInterBucket(); });
   const sources = [];
-  const z100Keys = ['AX0900', 'AX0903'];
+  const aabiKeys = ['AX0900', 'AX0903', 'AXH6401'];
   const z300Keys = ['MAX0900', 'MZ90330', 'MZ30012', 'MZ30010'];
 
   if (aabiFile) {
-    accumulateKeyInterStock(readFirstSheetRows(aabiFile), items, { keys: z100Keys });
-    sources.push({ role: 'aabiZ100', fileName: path.basename(aabiFile) });
+    // 统一 AABI_*：行内按工厂/库位拆七彩、新利、天正；旧 AABI_Z100_ 同样适用
+    accumulateKeyInterStock(readFirstSheetRows(aabiFile), items, { keys: aabiKeys });
+    sources.push({ role: 'aabi', fileName: path.basename(aabiFile) });
   } else if (rawFallbackFile) {
-    accumulateKeyInterStock(readFirstSheetRows(rawFallbackFile), items, { keys: z100Keys });
-    sources.push({ role: 'aabiZ100Fallback', fileName: path.basename(rawFallbackFile) });
+    accumulateKeyInterStock(readFirstSheetRows(rawFallbackFile), items, { keys: aabiKeys });
+    sources.push({ role: 'aabiFallback', fileName: path.basename(rawFallbackFile) });
   }
   if (z300File) {
     accumulateKeyInterStock(readFirstSheetRows(z300File), items, { keys: z300Keys });
     sources.push({ role: 'z300', fileName: path.basename(z300File) });
   }
+  // 兼容旧日：仅有拆分的 AABI_Z500_ 时补天正
   if (aabiZ500File) {
-    accumulateKeyInterStock(readFirstSheetRows(aabiZ500File), items, { keys: z100Keys, asTianzheng: true });
-    sources.push({ role: 'aabiZ500', fileName: path.basename(aabiZ500File) });
+    accumulateKeyInterStock(readFirstSheetRows(aabiZ500File), items, { keys: aabiKeys, asTianzheng: true });
+    sources.push({ role: 'aabiZ500Legacy', fileName: path.basename(aabiZ500File) });
   }
 
   const inboundByMonth = {};
@@ -3697,6 +4145,7 @@ function buildKeyIntermediates(aabiFile, z300File, inboundFile, rawFallbackFile,
       freeze: b.freeze,
       xinliStock: b.xinliStock,
       tianzhengStock: b.tianzhengStock,
+      hydroStock: b.hydroStock || 0,
       tianzhengPlants: plantMapToList(b.tianzhengPlants),
       rows: b.rows,
       plants: plantMapToList(b.plants)
@@ -3705,6 +4154,7 @@ function buildKeyIntermediates(aabiFile, z300File, inboundFile, rawFallbackFile,
 
   const aabi = outItems.AX0900;
   const ax0903 = outItems.AX0903;
+  const axh6401 = outItems.AXH6401;
   const max0900 = outItems.MAX0900;
   const ambi = outItems.MZ90330;
   const p12 = outItems.MZ30012;
@@ -3713,16 +4163,19 @@ function buildKeyIntermediates(aabiFile, z300File, inboundFile, rawFallbackFile,
   const table = {
     aabiStockAx0900: aabi.stock,
     aabiStockAx0903: ax0903.stock,
-    aabiXinliStock: roundTon((aabi.xinliStock || 0) + (ax0903.xinliStock || 0) + (max0900.xinliStock || 0)),
+    biStockAxh6401: axh6401.stock,
+    biHydroStockAxh6401: axh6401.hydroStock || 0,
+    aabiXinliStock: roundTon((aabi.xinliStock || 0) + (ax0903.xinliStock || 0) + (max0900.xinliStock || 0) + (axh6401.xinliStock || 0)),
     aabiTianzhengAx0900: aabi.tianzhengStock,
     aabiTianzhengAx0903: ax0903.tianzhengStock,
+    biTianzhengAxh6401: axh6401.tianzhengStock,
     max0900Stock: max0900.stock,
     ambiStock: ambi.stock,
     phthalStockMz30012: p12.stock,
     phthalStockMz30010: p10.stock
   };
   const demandPlan = parseAabiDemandPlan(aabiDemandFile);
-  const aabiSupplyGap = buildAabiSupplyGap(demandPlan, table, aabiGapOptions);
+  const aabiSupplyGap = buildAabiSupplyGap(demandPlan, table, Object.assign({}, aabiGapOptions, { monthPlans: KI_MONTH_PLANS }));
 
   return {
     loaded: sources.length > 0,
@@ -3733,6 +4186,7 @@ function buildKeyIntermediates(aabiFile, z300File, inboundFile, rawFallbackFile,
     inboundLocs: inboundLocLists,
     history,
     table,
+    monthPlans: KI_MONTH_PLANS,
     aabiDemandPlan: demandPlan,
     aabiSupplyGap
   };
@@ -3758,12 +4212,18 @@ const dept2ManualSupplementFile = dept2ExceptionManualFile || dept2RootManualFil
 const invFile    = findLatest('制造一部', '26年库存报表', { allowAutoFallback: true });
 const scFiles    = findMatchingFiles('物流', '事业部供应链各环节效率数据月看板');
 const planFile   = findLatestPreferMonthInName('生产计划', /生产计划/, { optional: true });
-const rawMaterialStockFile = findLatest('采购数据', /^原料.*\.xlsx$/i, { optional: true });
+const rawMaterialStockFile = findLatest('采购数据', /^原料(?!安全库存|采购计划).*\.xlsx$/i, { optional: true });
 const rawMaterialReportFile = null;
 const rawMaterialPlanFile = findLatest('采购数据', /原料采购计划/i, { optional: true });
+const rawMaterialSafeStockFile =
+  findLatest('原料安全库存', /原料安全库存/i, { optional: true }) ||
+  findLatest('采购数据', /原料安全库存/i, { optional: true });
+const rawMaterialZ100File = findLatestSapExportFile([(name) => /^YUANLIAO_Z100_/i.test(name)]);
 const stagnantFile = findLatest('呆滞品', /EXPORT|\.xlsx/i, { optional: true }) || findLatest('呆滞品', '', { optional: true });
-const aabiZ100File = findLatestSapExportFile([(name) => /^AABI_Z100_/i.test(name)]);
-const aabiZ500File = findLatestSapExportFile([(name) => /^AABI_Z500_/i.test(name)]);
+const aabiUnifiedFile = findLatestSapExportFile([(name) => /^AABI_\d{4}/i.test(name) && !/^AABI_Z/i.test(name)]);
+const aabiZ100File = aabiUnifiedFile || findLatestSapExportFile([(name) => /^AABI_Z100_/i.test(name)]);
+// 统一导出已含天正；仅当没有统一文件时才读旧 AABI_Z500_
+const aabiZ500File = aabiUnifiedFile ? null : findLatestSapExportFile([(name) => /^AABI_Z500_/i.test(name)]);
 const z300InterFile = findLatestSapExportFile([(name) => /^ZHONGJT_\d/i.test(name) && !/^ZHONGJT_Z/i.test(name)]);
 const chanliangInterFile = findLatestSapExportFile([(name) => /^CHANLIANG_INTER_/i.test(name)]);
 const aabiDemandFile = findLatestSrcFile(/AABI.*BI.*排产需求/i);
@@ -3811,27 +4271,41 @@ console.log('  库存品名已按对照表覆盖:', invNameHits, '项');
 const planMonth = planFile ? parseMonthFromFileName(planFile) : null;
 const deptMonth = Math.max(detectLatestMonthFromDept(dept1) || 0, detectLatestMonthFromDept(dept2) || 0) || null;
 const todayMonth = new Date().getMonth() + 1;
-const preferredCurrentMonth = planMonth || deptMonth || todayMonth;
+const preferredCurrentMonth = Math.max(planMonth || 0, deptMonth || 0) || todayMonth;
+overlayChanliangSap(dept1, dept2, {
+  currentMonth: preferredCurrentMonth,
+  dept1YieldFiles: [dept1ManualSupplementFile, dept1File],
+  dept2YieldFiles: [dept2ManualSupplementFile, dept2File]
+});
+if (dept1.sapChanliangFileName) {
+  console.log('  制造一部 SAP 直出:', dept1.sapChanliangFileName, '| 计划仍用手工:', dept1.planSourceFileName || '(同文件)');
+  console.log('  制造二部 SAP 直出:', dept2.sapChanliangFileName, '| 计划仍用手工:', dept2.planSourceFileName || '(同文件)');
+}
 const sc     = mergeSCFiles(scFiles, preferredCurrentMonth);
 const plan6  = planFile ? parsePlanFile(planFile, planMonth || preferredCurrentMonth) : { loaded: false, fileName: '', month: preferredCurrentMonth, plans: [] };
-const rawMaterials = buildRawMaterialData(rawMaterialStockFile, rawMaterialReportFile, rawMaterialPlanFile);
+const rawMaterials = buildRawMaterialData(
+  rawMaterialZ100File || rawMaterialStockFile,
+  rawMaterialReportFile,
+  rawMaterialPlanFile,
+  rawMaterialSafeStockFile
+);
 const stagnant = parseStagnantFile(stagnantFile);
 const aabiGapOptions = { asOfMonth: 7, pbcYtdProduced: 1751.784 };
 const keyIntermediates = buildKeyIntermediates(aabiZ100File, z300InterFile, chanliangInterFile, rawMaterialStockFile, aabiZ500File, aabiDemandFile, aabiGapOptions);
 console.log('\n=== 染颜料关键中间体 ===');
-console.log('  AABI Z100:', aabiZ100File ? path.basename(aabiZ100File) : (rawMaterialStockFile ? ('回退 ' + path.basename(rawMaterialStockFile)) : '无'));
-console.log('  AABI Z500:', aabiZ500File ? path.basename(aabiZ500File) : '无（天正生产量待日导）');
+console.log('  AABI:', aabiZ100File ? path.basename(aabiZ100File) : (rawMaterialStockFile ? ('回退 ' + path.basename(rawMaterialStockFile)) : '无'));
+if (aabiZ500File) console.log('  AABI Z500(旧):', path.basename(aabiZ500File));
 console.log('  Z300:', z300InterFile ? path.basename(z300InterFile) : '无');
 console.log('  入库:', chanliangInterFile ? path.basename(chanliangInterFile) : '无（待 CHANLIANG_INTER 日导）');
 console.log('  排产需求:', aabiDemandFile ? path.basename(aabiDemandFile) : '无');
 if (keyIntermediates && keyIntermediates.table) {
   const t = keyIntermediates.table;
-  console.log('  AX0900库存', t.aabiStockAx0900, 't / AX0903', t.aabiStockAx0903, 't / MAX0900', t.max0900Stock, 't');
+  console.log('  AX0900库存', t.aabiStockAx0900, 't / AX0903', t.aabiStockAx0903, 't / BI', t.biStockAxh6401, 't / MAX0900', t.max0900Stock, 't');
   console.log('  库存走势点数:', (keyIntermediates.history || []).length);
 }
 if (keyIntermediates && keyIntermediates.aabiSupplyGap && keyIntermediates.aabiSupplyGap.loaded) {
   const g = keyIntermediates.aabiSupplyGap;
-  console.log('  AABI缺口: 剩余额度', g.supply.remainingQuota, 't + 库存', g.inventory.total, 't vs 需求', g.demand.remainingTotal, 't → 缺口', g.balance.gap, 't');
+  console.log('  AABI缺口: 额度', g.supply.remainingQuota, '+库存', g.inventory.total, '(含MAX0900', g.inventory.max0900, ')+加氢计划', g.supply.hydroRemainingPlan, 'vs 需求', g.demand.remainingTotal, '→ 缺口', g.balance.gap, 't');
 }
 console.log('\n=== 库存历史快照（数量周转）===');
 const invHistory = collectInvHistorySnapshots();
@@ -3913,7 +4387,16 @@ console.log('制造一部 工段数:', dept1.workshops.length);
 console.log('制造二部 工段数:', dept2.workshops.length);
 console.log('库存报表 产品数:', inv.products.length);
 console.log('供应链 当月指标数:', Object.keys(sc.current.metrics).length);
-console.log('原料采购 项数:', rawMaterials.items.length);
+console.log('原料监控 项数:', rawMaterials.items.length, '| 约束表:', rawMaterials.safeStockFileName || '-', '| 库存:', rawMaterials.stockFileName || '-');
+const _followMonths = Object.keys(rawMaterials.followByMonth || {});
+if (_followMonths.length) {
+  console.log('原料采购跟进月:', _followMonths.map(m => {
+    const p = rawMaterials.followByMonth[m];
+    return m + '月(' + (p.itemCount || 0) + '项)';
+  }).join(', '));
+} else {
+  console.log('原料采购跟进月: (无 Sheet1 月度需求/采购计划)');
+}
 console.log('染颜料关键中间体 已加载:', !!(keyIntermediates && keyIntermediates.loaded));
 console.log('呆滞品(≥180天) 物料数:', (stagnant.materials||[]).length, '呆滞金额(万):', ((stagnant.summary&&stagnant.summary.totalAmount)||0)/10000);
 if (stagnant.turnover && stagnant.turnover.latest) {

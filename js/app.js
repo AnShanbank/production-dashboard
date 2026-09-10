@@ -20,7 +20,7 @@ function showView(name, opts){
   if (ds) ds.style.display = deptViews.indexOf(name) >= 0 ? 'inline' : 'none';
   if (name === 'production') activeProdZones = [];
   if (ms) {
-    ms.style.display = (name === 'import' || name === 'shipsample' || name === 'procurement' || name === 'qihold' || name === 'packaging' || name === 'stagnant') ? 'none' : 'inline';
+    ms.style.display = (name === 'import' || name === 'shipsample' || name === 'qihold' || name === 'packaging' || name === 'stagnant') ? 'none' : 'inline';
     ms.value = String(activeMonth);
   }
   Object.keys(charts).forEach(k=>destroyChart(k));

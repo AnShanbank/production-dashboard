@@ -365,6 +365,8 @@ function getShipExcelFilterBag(scope){
   if(scope==='quality') return shipDbState.qualityColFilters||(shipDbState.qualityColFilters={});
   if(scope==='prefs') return shipDbState.prefsColFilters||(shipDbState.prefsColFilters={});
   if(scope==='qihold') return qiHoldState.colFilters||(qiHoldState.colFilters={});
+  if(scope==='procRisk') return procRiskState.colFilters||(procRiskState.colFilters={});
+  if(scope==='procFollow') return procFollowState.colFilters||(procFollowState.colFilters={});
   if(scope==='factoryShip') return factoryShipState.colFilters||(factoryShipState.colFilters={});
   if(scope==='factoryShipCust') return factoryShipState.custColFilters||(factoryShipState.custColFilters={});
   if(scope==='customer'){
@@ -393,6 +395,8 @@ function getShipExcelFilterValue(scope, item, col){
   if(scope==='quality') return compareShipDbQualityValue(item, col);
   if(scope==='prefs') return compareShipDbPrefsValue(item, col);
   if(scope==='qihold') return compareQiHoldValue(item, col);
+  if(scope==='procRisk') return compareProcRiskValue(item, col);
+  if(scope==='procFollow') return compareProcRiskValue(item, col);
   if(scope==='factoryShip') return compareFactoryShipValue(item, col);
   if(scope==='factoryShipCust') return compareFactoryShipCustValue(item, col);
   if(scope==='customer') return compareShipDbCustomerOrderValue(item, col);
@@ -420,6 +424,12 @@ function getShipExcelFilterSourceRows(scope, skipCol){
   }
   if(scope==='qihold'){
     return getQiHoldDisplayRowsEx(window._qiHoldSourceRows||((qiHoldState.data&&qiHoldState.data.rows)||[]), skipCol);
+  }
+  if(scope==='procRisk'){
+    return getProcRiskDisplayRowsEx(window._procRiskSource||getProcRiskSourceRows(), skipCol);
+  }
+  if(scope==='procFollow'){
+    return getProcFollowDisplayRowsEx(window._procFollowSource||getProcFollowSourceRows(), skipCol);
   }
   if(scope==='factoryShip'){
     return getFactoryShipDisplayProductsEx(window._factoryShipSource||((factoryShipState.data&&factoryShipState.data.products)||[]), skipCol);
@@ -482,6 +492,16 @@ function applyShipExcelFilterBag(scope, nextBag){
   if(scope==='qihold'){
     qiHoldState.colFilters=nextBag||{};
     refreshQiHoldTable();
+    return;
+  }
+  if(scope==='procRisk'){
+    procRiskState.colFilters=nextBag||{};
+    refreshProcRiskDrawer();
+    return;
+  }
+  if(scope==='procFollow'){
+    procFollowState.colFilters=nextBag||{};
+    refreshProcFollowDrawer();
     return;
   }
   if(scope==='factoryShip'){

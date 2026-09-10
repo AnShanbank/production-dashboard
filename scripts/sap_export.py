@@ -6,8 +6,10 @@ SAP 数据自动导出脚本
       py sap_export.py BASE         # 同上（显式基础集）
       py sap_export.py ALL          # 导出全部（含 Z400、Z500 各一次）
       py sap_export.py ZMMR001_Z400 ZMMR001_Z500  # 按需：评估类分开导（真正可用深挖）
-      py sap_export.py ZMMR001_Z100_AABI          # 只导 AABI Z100（0880/0886/0885，工厂1010~1899）
-      py sap_export.py ZMMR001_Z500_AABI          # 只导 AABI Z500（天正生产量，三颗料）
+      py sap_export.py ZMMR001_Z100               # 原料监控：评估类 Z100，库位见原料安全库存表
+      py sap_export.py ZMMR001_AABI               # 只导 AABI/BI（评估类*，四颗料，工厂1010~1899）
+      py sap_export.py ZMMR001_Z100_AABI          # 同上（兼容旧名）
+      py sap_export.py ZMMR001_Z500_AABI          # 同上（兼容旧名；已与 Z100 合并）
       py sap_export.py ZPPR008_INTER              # 只导中间体入库（加氢/氨氧化，不混进 CHANLIANG）
       py sap_export.py ZPPU008      # 只导出拼混单
       py sap_export.py --user SD010 # 指定账号（多会话时）
@@ -163,6 +165,8 @@ def change_layout(session, layout_row=None, layout_name=None):
             exact = None
             partial = None
             best_both = None  # 多别名同属一套布局时，优先整行同时命中
+            best_score = None  # (exact_hits, partial_hits, row, joined)
+            names_u = [n.upper() for n in names]
             for i in range(max(row_count, 0)):
                 cell_vals = []
                 for cn in col_names:
@@ -175,18 +179,33 @@ def change_layout(session, layout_row=None, layout_name=None):
                 if not cell_vals:
                     continue
                 joined = ' | '.join(cell_vals)
-                hit_exact = [n for n in names if any(v == n for v in cell_vals)]
+                vals_u = [v.upper() for v in cell_vals]
+                exact_hits = sum(1 for n in names_u if any(v == n for v in vals_u))
+                partial_hits = sum(
+                    1 for n in names_u
+                    if any(n in v or v in n for v in vals_u)
+                )
+                score = (exact_hits, partial_hits, i, joined)
+                if best_score is None or score[0] > best_score[0] or (
+                    score[0] == best_score[0] and score[1] > best_score[1]
+                ):
+                    best_score = score
+                hit_exact = [n for n in names if any(v.upper() == n.upper() for v in cell_vals)]
                 if len(hit_exact) >= 2 and (best_both is None or len(hit_exact) > best_both[0]):
                     best_both = (len(hit_exact), i, joined)
                 for name_norm in names:
-                    if any(v == name_norm for v in cell_vals):
+                    nu = name_norm.upper()
+                    if any(v.upper() == nu for v in cell_vals):
                         if exact is None:
                             exact = (i, joined)
                         break
-                    if partial is None and any(name_norm in v or v in name_norm for v in cell_vals):
+                    if partial is None and any(nu in v.upper() or v.upper() in nu for v in cell_vals):
                         partial = (i, joined)
+            # 优先：同行同时命中多个别名（如 KC + cccc）> 评分最高 > 单点精确/模糊
             if best_both:
                 chosen, matched_text = best_both[1], best_both[2]
+            elif best_score and (best_score[0] + best_score[1]) >= 2:
+                chosen, matched_text = best_score[2], best_score[3]
             else:
                 picked = exact or partial
                 if picked:
@@ -196,7 +215,14 @@ def change_layout(session, layout_row=None, layout_name=None):
         if chosen is None:
             if layout_row is None:
                 raise RuntimeError('change_layout 需要 layout_name 或 layout_row')
-            chosen = int(layout_row)
+            try:
+                row_count = int(grid.RowCount)
+            except Exception:
+                row_count = 0
+            if layout_row == 'last' or int(layout_row) < 0:
+                chosen = max(row_count - 1, 0)
+            else:
+                chosen = int(layout_row)
             try:
                 matched_text = str(grid.getCellValue(chosen, 'TEXT') or '').strip()
             except Exception:
@@ -850,15 +876,68 @@ def export_zppr013(session):
 # 深挖库位：8301+4101 对齐真正可用；4301 计入鞍山/七彩非限制（匹配时再踢）
 ZMMR001_DEEP_LGORTS = ['8301', '4101', '4301']
 
-# 染颜料关键中间体物料（AABI 干品/AX0903/潮品 + AMBI + 邻苯 MZ30010/MZ30012）
+# 原料监控库位：来自《原料安全库存》Sheet1「原料库存」列（与 Z400/Z500 深挖库位分开）
+ZMMR001_Z100_LGORTS = [
+    '1101', '1102', '1103', '1104', '1105',
+    '1201', '1302', '1303', '2101', '8301', '8302',
+]
+
+# 染颜料关键中间体物料（AABI 干品/AX0903/潮品 + BI + AMBI + 邻苯 MZ30010/MZ30012）
 # 邻苯 MZ30015 不导出、不统计
-AABI_Z100_MATNRS = ['1200000000880', '1200000000886', '1200000000885']
-KEY_INTER_MATNRS = AABI_Z100_MATNRS + [
+# AABI 专用：评估类 *（一次导全评估类），含天正 Z500；不再拆 Z100/Z500 两份
+AABI_MATNRS = [
+    '1200000000880',  # AX0900 AABI 干品
+    '1200000000886',  # AX0903
+    '1200000000885',  # MAX0900 AABI 潮品
+    '2200000040520',  # AXH6401 BI
+]
+AABI_Z100_MATNRS = AABI_MATNRS  # 兼容旧引用
+KEY_INTER_MATNRS = AABI_MATNRS + [
     '1200000020720',  # MZ90330 AMBI
     '1200000020721',  # MZ90330 受托加工
     '2100000020020',  # MZ30010 邻苯二腈
     '2100000020110',  # MZ30012 邻苯二腈 AT0100
 ]
+
+
+def _clear_select_option(session, field_prefix):
+    """清空选择屏幕上的单个 select-option（含多值/区间），避免上次导出残留。"""
+    fill_field(session, f'{field_prefix}-LOW', '')
+    fill_field(session, f'{field_prefix}-HIGH', '')
+    time.sleep(0.3)
+    try:
+        session.findById(f"wnd[0]/usr/btn%_{field_prefix}_%_APP_%-VALU_PUSH").press()
+        time.sleep(0.5)
+        # 单值 / 区间 / 排除 等页签都清一遍（残留常藏在区间页）
+        for tab in ('tabpSIVA', 'tabpINTL', 'tabpNOSI', 'tabpNEIN'):
+            try:
+                session.findById(f'wnd[1]/usr/tabsTAB_STRIP/{tab}').select()
+                time.sleep(0.2)
+            except Exception:
+                continue
+            try:
+                session.findById('wnd[1]/tbar[0]/btn[16]').press()  # 全部删除
+                time.sleep(0.2)
+            except Exception:
+                pass
+        try:
+            # 回到单值页再确认
+            session.findById('wnd[1]/usr/tabsTAB_STRIP/tabpSIVA').select()
+        except Exception:
+            pass
+        try:
+            session.findById('wnd[1]/tbar[0]/btn[8]').press()  # 采用
+            time.sleep(0.3)
+        except Exception:
+            try:
+                session.findById('wnd[1]/tbar[0]/btn[12]').press()
+            except Exception:
+                pass
+        fill_field(session, f'{field_prefix}-LOW', '')
+        fill_field(session, f'{field_prefix}-HIGH', '')
+        print(f'  [INFO] 已清空 {field_prefix} 多值/区间')
+    except Exception as e:
+        print(f'  [WARN] Clear {field_prefix} multi-select: {e}')
 
 
 def _fill_matnr_multi(session, matnrs):
@@ -887,6 +966,8 @@ def _fill_matnr_multi(session, matnrs):
 
 def _fill_lgort_multi(session, lgorts):
     """库存地点多选弹窗填写。"""
+    if not lgorts:
+        return
     time.sleep(1)
     try:
         session.findById("wnd[0]/usr/btn%_S_LGORT_%_APP_%-VALU_PUSH").press()
@@ -903,48 +984,136 @@ def _fill_lgort_multi(session, lgorts):
         print(f'  [WARN] Storage location selection: {e}')
 
 
-def _export_zmmr001_deep_bklas(session, bklas, filename):
-    """ZMMR001 单评估类深挖导出（工厂1010 + 全库位）。
+def _lgort_to_ranges(lgorts):
+    """把离散库位压成 LOW-HIGH 区间，减少多选行数（可见行通常不足 10）。"""
+    nums = []
+    for g in lgorts:
+        s = str(g).strip()
+        if s.isdigit():
+            nums.append(s)
+    nums = sorted(set(nums), key=lambda x: (len(x), x))
+    if not nums:
+        return []
+    ranges = []
+    start = prev = nums[0]
+    for cur in nums[1:]:
+        if len(cur) == len(prev) and int(cur) == int(prev) + 1:
+            prev = cur
+            continue
+        ranges.append((start, prev if prev != start else ''))
+        start = prev = cur
+    ranges.append((start, prev if prev != start else ''))
+    return ranges
 
-    评估类分开查，避免 Z400+Z500 同一次 ALV 过大过慢；
-    下游再合并进库存报表「（四）ZMMR001」页签。
+
+def _fill_lgort_ranges(session, lgorts):
+    """逐库位写入多选（不依赖 HIGH 区间；可见行不够时插行）。"""
+    vals = [str(g).strip() for g in (lgorts or []) if str(g).strip()]
+    if not vals:
+        return
+    time.sleep(1)
+    session.findById("wnd[0]/usr/btn%_S_LGORT_%_APP_%-VALU_PUSH").press()
+    time.sleep(0.5)
+    try:
+        session.findById('wnd[1]/tbar[0]/btn[16]').press()
+        time.sleep(0.3)
+    except Exception:
+        pass
+    base = (
+        'wnd[1]/usr/tabsTAB_STRIP/tabpSIVA/'
+        'ssubSCREEN_HEADER:SAPLALDB:3010/tblSAPLALDBSINGLE/'
+    )
+    for idx, lgort in enumerate(vals):
+        # 行不够时尝试插行（常见工具栏 btn[13]）
+        wrote = False
+        for _try in range(3):
+            try:
+                session.findById(base + f'ctxtRSCSEL_255-SLOW_I[1,{idx}]').text = lgort
+                wrote = True
+                break
+            except Exception:
+                try:
+                    session.findById('wnd[1]/tbar[0]/btn[13]').press()
+                    time.sleep(0.15)
+                except Exception:
+                    pass
+        if not wrote:
+            # 回退：与深挖一致从第 1 行起写（最多约 7~8 个可见行）
+            try:
+                session.findById(base + f'ctxtRSCSEL_255-SLOW_I[1,{idx + 1}]').text = lgort
+                wrote = True
+            except Exception as e:
+                print(f'  [WARN] 库位写入失败 {lgort} @row{idx}: {e}')
+                break
+    session.findById('wnd[1]/tbar[0]/btn[8]').press()
+    time.sleep(0.5)
+    print(f'  [INFO] 库位条件(逐值): {"+".join(vals)}')
+
+
+def _export_zmmr001_deep_bklas(session, bklas, filename, lgorts=None, lgort_mode='deep',
+                               layout_row=47, layout_name=None):
+    """ZMMR001 单评估类导出（工厂1010 + 指定库位）。
+
+    评估类分开查，避免 Z400+Z500+Z100 同一次 ALV 过大过慢；
+    Z400/Z500 下游合并进库存报表「（四）ZMMR001」；Z100 供原料监控单独使用。
+    lgort_mode:
+      - deep: 沿用深挖三库位写法（Z400/Z500）
+      - ranges: 多库位逐值写入
+      - none: 不限库位（仅评估类；下游清洗）
     """
+    locs = list(lgorts) if lgorts is not None else list(ZMMR001_DEEP_LGORTS)
     name = f'ZMMR001 库存({bklas})'
     print('\n' + '=' * 50)
     print(f'  {name}')
     print(f'  工厂: 1010, 评估类: {bklas}（单独查询）')
-    print(f'  库位: {"+".join(ZMMR001_DEEP_LGORTS)}（仅深挖用；不影响主表/ZPPR）')
+    if lgort_mode == 'none' or not locs:
+        print('  库位: *（不限，下游再按原料监控库位过滤）')
+    else:
+        print(f'  库位: {"+".join(locs)}')
     print('=' * 50)
 
     enter_tcode(session, 'ZMMR001')
+    # 清掉上一笔（AABI/中间体/库位）残留多值，否则深挖会串条件
+    _clear_select_option(session, 'S_MATNR')
+    _clear_select_option(session, 'S_LGORT')
     fill_field(session, 'S_WERKS-LOW', '1010')
+    fill_field(session, 'S_WERKS-HIGH', '')
     fill_field(session, 'S_BKLAS-LOW', bklas)
-    _fill_lgort_multi(session, ZMMR001_DEEP_LGORTS)
+    fill_field(session, 'S_BKLAS-HIGH', '')
+    fill_field(session, 'S_LGORT-LOW', '')
+    fill_field(session, 'S_LGORT-HIGH', '')
+    if lgort_mode == 'ranges' and locs:
+        _fill_lgort_ranges(session, locs)
+    elif lgort_mode != 'none' and locs:
+        _fill_lgort_multi(session, locs)
 
     execute(session)
-    change_layout(session, 47)
+    change_layout(session, layout_row=layout_row, layout_name=layout_name)
     export_alv(session, filename)
     collect_file(filename)
     print(f'  [OK] {name} 完成')
 
 
-def _export_zmmr001_aabi(session, bklas, filename, title):
-    """ZMMR001 AABI 定向导出：工厂 1010~1899 + 指定评估类 + 0880/0886/0885。
+def export_zmmr001_aabi(session):
+    """ZMMR001 — AABI/BI 专用（一份）。
 
-    复制日常 Z300 流程，不限库位（外厂/新利/天正在 1101 等库）。
-    文件名按日更 AABI_{评估类}_MMDD.XLSX，不用录制里的 AABISX。
+    工厂 1010~1899，评估类 *（全评估类，含原 Z100 七彩/新利 + Z500 天正），
+    物料：AX0900 / AX0903 / MAX0900 / AXH6401(BI)。
+    文件名日更 AABI_MMDD.XLSX（不再拆 Z100/Z500）。
     """
+    filename = f'AABI_{TODAY}.XLSX'
+    title = 'ZMMR001 AABI/BI库存(评估类*)'
     print('\n' + '=' * 50)
     print(f'  {title}')
-    print(f'  工厂: 1010~1899, 评估类: {bklas}')
-    print(f'  物料: {", ".join(AABI_Z100_MATNRS)}')
+    print(f'  工厂: 1010~1899, 评估类: *')
+    print(f'  物料: {", ".join(AABI_MATNRS)}')
     print('=' * 50)
 
     enter_tcode(session, 'ZMMR001')
     fill_field(session, 'S_WERKS-LOW', '1010')
     fill_field(session, 'S_WERKS-HIGH', '1899')
-    fill_field(session, 'S_BKLAS-LOW', bklas)
-    _fill_matnr_multi(session, AABI_Z100_MATNRS)
+    fill_field(session, 'S_BKLAS-LOW', '*')
+    _fill_matnr_multi(session, AABI_MATNRS)
     execute(session)
     change_layout(session, 47)
     export_alv(session, filename)
@@ -953,20 +1122,13 @@ def _export_zmmr001_aabi(session, bklas, filename, title):
 
 
 def export_zmmr001_z100_aabi(session):
-    """ZMMR001 — AABI 库存（Z100）。红圈：AX0900/AX0903 库存、新利库存。"""
-    _export_zmmr001_aabi(
-        session, 'Z100', f'AABI_Z100_{TODAY}.XLSX', 'ZMMR001 AABI库存(Z100)'
-    )
+    """兼容旧命令名 → 统一 AABI/BI 导出。"""
+    export_zmmr001_aabi(session)
 
 
 def export_zmmr001_z500_aabi(session):
-    """ZMMR001 — AABI 天正侧（Z500）。红圈：天正生产量 41.97 / 23.70。
-
-    只导三颗 AABI 物料，不是全量 Z500 深挖，可跟日常一起跑。
-    """
-    _export_zmmr001_aabi(
-        session, 'Z500', f'AABI_Z500_{TODAY}.XLSX', 'ZMMR001 AABI天正(Z500)'
-    )
+    """兼容旧命令名 → 统一 AABI/BI 导出（已与 Z100 合并，不再单独导）。"""
+    print('  [INFO] ZMMR001_Z500_AABI 已合并进 ZMMR001_AABI，跳过重复导出')
 
 
 def export_zmmr001_z400(session):
@@ -977,6 +1139,24 @@ def export_zmmr001_z400(session):
 def export_zmmr001_z500(session):
     """ZMMR001 — 半成品评估类 Z500（库位 8301+4101+4301）"""
     _export_zmmr001_deep_bklas(session, 'Z500', f'ZHONGJT_Z500_{TODAY}.XLSX')
+
+
+def export_zmmr001_z100(session):
+    """ZMMR001 — 原料监控评估类 Z100（不与 Z400/Z500 混导）。
+
+    不限库位全量导出；监控库位在 build-data 侧按 ZMMR001_Z100_LGORTS 过滤。
+    布局：VARIANT=KC / 描述含 cccc（找不到则回退最后一行）。
+    """
+    _export_zmmr001_deep_bklas(
+        session,
+        'Z100',
+        f'YUANLIAO_Z100_{TODAY}.XLSX',
+        lgorts=[],
+        lgort_mode='none',
+        layout_row='last',
+        layout_name=['KC', 'cccc', 'CCCC'],
+    )
+    print(f'  [INFO] 监控库位下游过滤: {"+".join(ZMMR001_Z100_LGORTS)}')
 
 
 def export_zmmr001(session):
@@ -1032,10 +1212,12 @@ TCodes = {
     'ZSDR016': export_zsdr016,
     'ZPPR013': export_zppr013,
     'ZMMR001': export_zmmr001,
+    'ZMMR001_AABI': export_zmmr001_aabi,
     'ZMMR001_Z100_AABI': export_zmmr001_z100_aabi,
     'ZMMR001_Z500_AABI': export_zmmr001_z500_aabi,
     'ZMMR001_Z400': export_zmmr001_z400,
     'ZMMR001_Z500': export_zmmr001_z500,
+    'ZMMR001_Z100': export_zmmr001_z100,
 }
 
 # 日常默认：不含 Z400/Z500（太慢；真正可用改专项按需导）
@@ -1047,8 +1229,8 @@ DEFAULT_TCODE_ORDER = [
     'ZSDR016',
     'ZPPR013',
     'ZMMR001',            # 中间体 Z300：AMBI / 邻苯 / MAX0900 潮品
-    'ZMMR001_Z100_AABI',  # AABI 干品+AX0903+潮品（Z100）→ 库存/新利红圈
-    'ZMMR001_Z500_AABI',  # AABI 三颗料 Z500（天正生产量红圈，非全量深挖）
+    'ZMMR001_AABI',       # AABI+BI（评估类*，一份含七彩/新利/天正）
+    'ZMMR001_Z100',       # 原料监控 Z100（全库位，布局 KC/ccccc；下游按监控库位清洗）
 ]
 
 # 专项深挖：评估类分开、库位全套
@@ -1131,10 +1313,10 @@ def main():
         else:
             bad = [t for t in rest if t not in TCodes]
             print(f'未知事务码: {bad}')
-            print(f'可选: {list(TCodes.keys())} / ALL / BASE / ZMMR001_Z400_Z500')
+            print(f'可选: {list(TCodes.keys())} / ALL / BASE / ZMMR001_Z400_Z500 / ZMMR001_Z100')
             sys.exit(1)
     else:
-        print('  [INFO] 默认日常导出（不含 Z400/Z500）。真正可用请跑：一键导出Z400Z500并更新库存报表auto.bat')
+        print('  [INFO] 默认日常导出（不含 Z400/Z500）。含原料 Z100；真正可用请跑：一键导出Z400Z500并更新库存报表auto.bat')
         run_export_targets(session, DEFAULT_TCODE_ORDER, required_user=active_user)
 
     print('\n' + '=' * 50)

@@ -42,7 +42,7 @@ echo %date% %time%>"%PIPELINE_LOCK%"
 
 echo [INFO] Please keep SAP GUI open.
 
-echo [INFO] 日常导出不含全量 Z400/Z500。AABI 会另导 Z100/Z500 三颗料；真正可用请另跑: 一键导出Z400Z500并更新库存报表auto.bat
+echo [INFO] 日常导出不含全量 Z400/Z500。含原料监控 Z100（KC布局）。真正可用请另跑: 一键导出Z400Z500并更新库存报表auto.bat
 
 REM 产量/库存一键导出固定用 PP001，避免多开 SD010 时误用第一个会话
 

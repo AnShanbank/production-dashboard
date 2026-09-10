@@ -185,7 +185,8 @@ function renderImport(){
     { id:'sc',    label:'供应链各环节效率月看板', file:store.sc },
     { id:'shipSample', label:'船样订单表', file:store.shipSample||{} },
     { id:'rawStock', label:'原料库存明细', file:{ loaded:!!(store.rawMaterials && store.rawMaterials.stockFileName), fileName:(store.rawMaterials && store.rawMaterials.stockFileName) || '等待导入' } },
-    { id:'rawPlan', label:'原料采购计划', file:{ loaded:!!(store.rawMaterials && store.rawMaterials.planFileName), fileName:(store.rawMaterials && store.rawMaterials.planFileName) || '等待导入' } }
+    { id:'rawPlan', label:'原料采购计划', file:{ loaded:!!(store.rawMaterials && store.rawMaterials.planFileName), fileName:(store.rawMaterials && store.rawMaterials.planFileName) || '等待导入' } },
+    { id:'rawSafeStock', label:'原料安全库存约束', file:{ loaded:!!(store.rawMaterials && store.rawMaterials.safeStockFileName), fileName:(store.rawMaterials && store.rawMaterials.safeStockFileName) || '等待导入' } }
   ];
   h+='<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:16px">';
   files.forEach(function(f){
@@ -217,7 +218,8 @@ function renderImport(){
     { id:'sc', label:'事业部供应链各环节效率数据月看板', desc:'各月看板/对比/销售数据' },
     { id:'shipSample', label:'船样.xlsx', desc:'订单明细 / 匹配日期 / 渠道周期 / 拼混状态' },
     { id:'rawStock', label:'原料库存明细.xlsx', desc:'SAP 导出的原料库存明细，用于当前库存口径' },
-    { id:'rawPlan', label:'7月原料采购计划.xlsx', desc:'原料需求/计划库存/安全库存/采购计划' }
+    { id:'rawPlan', label:'7月原料采购计划.xlsx', desc:'原料需求/计划库存/安全库存/采购计划' },
+    { id:'rawSafeStock', label:'原料安全库存.xlsx', desc:'约束表：安全库存/独家供应/存放位置（季度调整）' }
   ];
   fds.forEach(function(f,i){
     h+='<div class="drop-zone" style="padding:14px;margin-bottom:8px" id="drop'+i+'" onclick="document.getElementById(\'fileInp'+i+'\').click()">';

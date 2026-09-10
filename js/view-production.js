@@ -245,12 +245,12 @@ function renderProduction(){
   h += '<div style="font-size:11px;color:var(--text-dim);line-height:1.7;margin:0 0 10px;padding:8px 10px;background:var(--surface);border:1px solid var(--border);border-radius:6px">';
   h += '<div><strong style="color:var(--text)">数据来源</strong></div>';
   h += '<div>计划来源：手工补充版「月度生产计划」日列累计（当月1号～当日前一天，kg÷1000）</div>';
-  h += '<div>SAP来源：auto/原始生产数据</div>';
+  h += '<div>SAP来源：' + ((src1.sapFile || src2.sapFile) ? ('CHANLIANG 直出·成品口径（' + (src1.sapFile || src2.sapFile) + '；偶合料/步料等中间体只在工段明细）') : 'auto/原始生产数据') + '</div>';
   h += '<div>OA实际来源：生产运营看板实际入库数据</div>';
   h += '<div style="margin-top:4px">制造一部 · 计划文件：'+(src1.planFile || '未加载')+(src1.planUpdatedAt ? ' · 更新 '+formatProdSourceTime(src1.planUpdatedAt) : '')+'</div>';
-  h += '<div>制造一部 · 实际/SAP文件：'+(src1.actualFile || '未加载')+(src1.actualUpdatedAt ? ' · 更新 '+formatProdSourceTime(src1.actualUpdatedAt) : '')+'</div>';
+  h += '<div>制造一部 · OA实际：'+(src1.actualFile || '未加载')+(src1.actualUpdatedAt ? ' · 更新 '+formatProdSourceTime(src1.actualUpdatedAt) : '')+(src1.sapFile ? ' · SAP：'+src1.sapFile : '')+'</div>';
   h += '<div style="margin-top:4px">制造二部 · 计划文件：'+(src2.planFile || '未加载')+(src2.planUpdatedAt ? ' · 更新 '+formatProdSourceTime(src2.planUpdatedAt) : '')+'</div>';
-  h += '<div>制造二部 · 实际/SAP文件：'+(src2.actualFile || '未加载')+(src2.actualUpdatedAt ? ' · 更新 '+formatProdSourceTime(src2.actualUpdatedAt) : '')+'</div>';
+  h += '<div>制造二部 · OA实际：'+(src2.actualFile || '未加载')+(src2.actualUpdatedAt ? ' · 更新 '+formatProdSourceTime(src2.actualUpdatedAt) : '')+(src2.sapFile ? ' · SAP：'+src2.sapFile : '')+'</div>';
   function planMonthHint(deptData, label){
     var imported = Number(deptData && deptData.planMonthImported) || 0;
     if(imported > 0 && activeMonth > imported){

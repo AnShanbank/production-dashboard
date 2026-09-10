@@ -13,6 +13,37 @@ try {
 function getPristineInitialData(){
   return PRISTINE_INITIAL_DATA || window.INITIAL_DATA || null;
 }
+function rawMaterialsNeedsConstraintRefresh(localRaw, initRaw){
+  if(!initRaw || !initRaw.loaded || !initRaw.safeStockFileName) return false;
+  if(!localRaw || !localRaw.loaded) return true;
+  var initSafe=Number((initRaw.summary&&initRaw.summary.totalSafeStock)||0);
+  var localSafe=Number((localRaw.summary&&localRaw.summary.totalSafeStock)||0);
+  if(!localRaw.safeStockFileName) return true;
+  if(localSafe===0 && initSafe>0) return true;
+  // 本地仍是旧「无约束」结构：缺 constraintMatched / monitorLgorts
+  var sample=(localRaw.items&&localRaw.items[0])||null;
+  if(initSafe>0 && sample && typeof sample.constraintMatched==='undefined' && !(localRaw.monitorLgorts&&localRaw.monitorLgorts.length)) return true;
+  // 新月度采购跟进（Sheet1 需求/采购计划）本地缺失时同步
+  var initFollow=initRaw.followByMonth||{};
+  var localFollow=localRaw.followByMonth||{};
+  var months=Object.keys(initFollow);
+  for(var i=0;i<months.length;i++){
+    var m=months[i];
+    if(!localFollow[m] || Number(localFollow[m].itemCount||0)<Number(initFollow[m].itemCount||0)) return true;
+  }
+  return false;
+}
+function cloneRawMaterials(src){
+  try{ return JSON.parse(JSON.stringify(src)); }catch(e){ return src; }
+}
+function ensureRawMaterialsFromInitial(target){
+  if(!target) return false;
+  var pristine=getPristineInitialData();
+  var initRaw=pristine && pristine.rawMaterials;
+  if(!rawMaterialsNeedsConstraintRefresh(target.rawMaterials, initRaw)) return false;
+  target.rawMaterials=cloneRawMaterials(initRaw);
+  return true;
+}
 var STORE_SCHEMA_VERSION = '20260813_prod_merge_v4';
 var STORE_KEY = ((typeof IS_AUTO_MODE !== 'undefined' && IS_AUTO_MODE) ? 'scm_store_auto' : 'scm_store') + '_' + STORE_SCHEMA_VERSION;
 var _sharedStorePushTimer = null;
@@ -23,6 +54,8 @@ function isLocalDevHost() {
 }
 function saveStore(opts) {
   opts = opts || {};
+  // 离线单文件已内嵌完整快照：禁止再 JSON.stringify 整包写 localStorage（打开会卡数秒）
+  if (window.__SCM_OFFLINE_HTML) return;
   try {
     var ts=new Date().toISOString();
     store._savedAt=ts;
@@ -56,6 +89,7 @@ function applySharedStoreInPlace(remote) {
     if (pristine._builtAt) store._builtAt = pristine._builtAt;
     if (pristine.materialNameMap) store.materialNameMap = pristine.materialNameMap;
     if (pristine.keyIntermediates) store.keyIntermediates = pristine.keyIntermediates;
+    ensureRawMaterialsFromInitial(store);
     store._prodLogicVersion = Math.max(Number(store._prodLogicVersion) || 0, 7);
   }
   if (typeof enrichInvProductsWithMaterialNames === 'function' && store.inv) {
@@ -340,6 +374,7 @@ function applyDeptProductionFromInitial(savedDept, initialDept){
     planSourceUpdatedAt: initialDept.planSourceUpdatedAt || savedDept.planSourceUpdatedAt,
     planFileName: initialDept.planFileName || savedDept.planFileName,
     manualSupplementFileName: initialDept.manualSupplementFileName || savedDept.manualSupplementFileName,
+    sapChanliangFileName: initialDept.sapChanliangFileName || savedDept.sapChanliangFileName,
     dataDate: initialDept.dataDate || savedDept.dataDate,
     loaded: initialDept.loaded != null ? initialDept.loaded : savedDept.loaded
   });
@@ -429,7 +464,7 @@ function loadStore() {
       var lsVer=d._builtAt||'';
       var dataJsNewer = !!(jsVer && jsVer>lsVer);
       // 生产监控并集逻辑版本：升版时强制用 data.js 对齐产量/计划/工段
-      var PROD_LOGIC_VERSION = 8;
+      var PROD_LOGIC_VERSION = 10;
       var logicNewer = (Number(d._prodLogicVersion) || 0) < PROD_LOGIC_VERSION;
       // data.js 更新时不再整包丢弃 localStorage：产量跟 data.js 刷新，月计划按月合并保留历史
       if((dataJsNewer || logicNewer) && window.INITIAL_DATA){
@@ -479,6 +514,7 @@ function loadStore() {
       }
       if(window.INITIAL_DATA && window.INITIAL_DATA.shipSample && window.INITIAL_DATA.shipSample.loaded && !d.shipSample) return null;
       if(window.INITIAL_DATA && window.INITIAL_DATA.rawMaterials && window.INITIAL_DATA.rawMaterials.loaded && !d.rawMaterials) return null;
+      ensureRawMaterialsFromInitial(d);
       if(window.INITIAL_DATA && window.INITIAL_DATA.stagnant && window.INITIAL_DATA.stagnant.loaded && !d.stagnant) return null;
       if(window.INITIAL_DATA && window.INITIAL_DATA.keyIntermediates){
         d.keyIntermediates = window.INITIAL_DATA.keyIntermediates;
@@ -488,6 +524,7 @@ function loadStore() {
   } catch(e) {}
   return null;
 }
+/* SCM_EXPORT_STORE_BEGIN */
 const store = loadStore()
   || (function(){
     var src = getPristineInitialData();
@@ -649,6 +686,8 @@ const store = loadStore()
       stockFileName: '',
       reportFileName: '',
       planFileName: '',
+      safeStockFileName: '',
+      monitorLgorts: [],
       summary: {},
       items: []
     },
@@ -674,6 +713,7 @@ const store = loadStore()
       aabiSupplyGap: { loaded: false }
     }
   };
+/* SCM_EXPORT_STORE_END */
 ['dept1','dept2'].forEach(function(k){ enrichDeptWorkshopDetails(store[k]); });
 if(window.INITIAL_DATA && window.INITIAL_DATA.materialNameMap){
   store.materialNameMap = window.INITIAL_DATA.materialNameMap;
@@ -1395,6 +1435,7 @@ function getDeptProductionSourceSummary(deptData){
   return {
     actualFile: d.actualSourceFileName || d.fileName || '',
     planFile: d.planSourceFileName || d.planFileName || d.manualSupplementFileName || '',
+    sapFile: d.sapChanliangFileName || '',
     actualUpdatedAt: d.actualSourceUpdatedAt || '',
     planUpdatedAt: d.planSourceUpdatedAt || d.exceptionUpdatedAt || ''
   };
@@ -1955,6 +1996,8 @@ function isShipDbOfflineMode(){
 function switchMonth(val) {
   activeMonth = parseInt(val);
   showView(activeView);
+  if(typeof refreshProcRiskDrawer==='function') refreshProcRiskDrawer();
+  if(typeof refreshProcFollowDrawer==='function') refreshProcFollowDrawer();
 }
 function parseMonthFromText(text){
   var str=String(text==null?'':text);

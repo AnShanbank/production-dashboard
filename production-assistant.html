@@ -14,7 +14,7 @@
 <script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-zoom@2.2.0/dist/chartjs-plugin-zoom.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/gsap.min.js"></script>
-<link rel="stylesheet" href="css/app.css?v=2026-09-03c">
+<link rel="stylesheet" href="css/app.css?v=2026-09-10">
 </head>
 <body>
 
@@ -39,7 +39,7 @@
   <div class="nav-item" data-view="inventory"><span class="nav-icon">&#x1F4E6;</span> 库存预警</div>
   <div class="nav-item" data-view="stagnant"><span class="nav-icon">&#x23F1;</span> 呆滞品管理</div>
   <div class="nav-item" data-view="qihold"><span class="nav-icon">&#x23F3;</span> 在检释放</div>
-  <div class="nav-item" data-view="procurement"><span class="nav-icon">&#x1F6D2;</span> 原料采购</div>
+  <div class="nav-item" data-view="procurement"><span class="nav-icon">&#x1F6D2;</span> 原料监控</div>
   <div class="nav-item" data-view="shipsample"><span class="nav-icon">&#x26F5;</span> 订单管理</div>
   <div class="nav-item" data-view="packaging"><span class="nav-icon">&#x1F4CB;</span> 统一包装</div>
   <div class="nav-item" data-view="efficiency"><span class="nav-icon">&#x1F465;</span> 人效分析</div>
@@ -87,7 +87,7 @@
       <span class="auto-refresh-status" id="autoRefreshStatus"></span>
     </div>
     <button class="btn btn-sm btn-primary" onclick="autoImportFolder()" title="选择数据源文件夹，自动匹配最新文件">&#x21BB; 一键刷新数据</button>
-	    <button class="btn btn-sm" onclick="exportData()" title="导出当前数据为 data.js">&#x1F4BE; 导出</button>
+	    <button class="btn btn-sm" onclick="exportData()" title="导出离线单文件 HTML">&#x1F4BE; 导出</button>
     <button class="btn btn-primary btn-sm" onclick="document.querySelector('[data-view=import]').click()">&#x1F4C1; 导入</button>
     <button class="btn btn-sm" onclick="lockApp()" title="锁定屏幕">&#x1F512;</button>
   </div>
@@ -117,34 +117,34 @@
 <input type="file" id="fileInp8" accept=".xlsx,.xls" style="display:none" onchange="handleFileInp(8,event)">
 <input type="file" id="fileInp9" accept=".xlsx,.xls" style="display:none" onchange="handleFileInp(9,event)">
 
-<script src="data.js?v=2026-09-03c"></script>
-<script src="js/debug.js?v=2026-09-03c"></script>
-<script src="js/auth.js?v=2026-09-03c"></script>
-<script src="js/theme.js?v=2026-09-03c"></script>
-<script src="js/utils-early.js?v=2026-09-03c"></script>
-<script src="js/store.js?v=2026-09-03c"></script>
-<script src="js/utils.js?v=2026-09-03c"></script>
-<script src="js/ship-sample.js?v=2026-09-03c"></script>
-<script src="js/drawer.js?v=2026-09-03c"></script>
-<script src="js/charts.js?v=2026-09-03c"></script>
-<script src="js/view-dashboard.js?v=2026-09-03c"></script>
-<script src="js/view-production.js?v=2026-09-03c"></script>
-<script src="js/view-inventory.js?v=2026-09-03c"></script>
-<script src="js/view-key-intermediates.js?v=2026-09-03c"></script>
-<script src="js/view-stagnant.js?v=2026-09-03c"></script>
-<script src="js/view-packaging.js?v=2026-09-03c"></script>
-<script src="js/view-qihold.js?v=2026-09-03c"></script>
-<script src="js/view-procurement.js?v=2026-09-03c"></script>
-<script src="js/ship-db-core.js?v=2026-09-03c"></script>
-<script src="js/ship-db-timeline.js?v=2026-09-03c"></script>
-<script src="js/ship-db-render.js?v=2026-09-03c"></script>
-<script src="js/view-orders.js?v=2026-09-03c"></script>
-<script src="js/view-other.js?v=2026-09-03c"></script>
-<script src="js/import-parse.js?v=2026-09-03c"></script>
-<script src="js/export.js?v=2026-09-03c"></script>
-  <script src="js/folder-import.js?v=2026-09-03c"></script>
-  <script src="js/data-sync.js?v=2026-09-03c"></script>
-  <script src="js/auto-refresh.js?v=2026-09-03c"></script>
-  <script src="js/app.js?v=2026-09-03c"></script>
+<script src="data.js?v=2026-09-10"></script>
+<script src="js/debug.js?v=2026-09-10"></script>
+<script src="js/auth.js?v=2026-09-10"></script>
+<script src="js/theme.js?v=2026-09-10"></script>
+<script src="js/utils-early.js?v=2026-09-10"></script>
+<script src="js/store.js?v=2026-09-10"></script>
+<script src="js/utils.js?v=2026-09-10"></script>
+<script src="js/ship-sample.js?v=2026-09-10"></script>
+<script src="js/drawer.js?v=2026-09-10"></script>
+<script src="js/charts.js?v=2026-09-10"></script>
+<script src="js/view-dashboard.js?v=2026-09-10"></script>
+<script src="js/view-production.js?v=2026-09-10"></script>
+<script src="js/view-inventory.js?v=2026-09-10"></script>
+<script src="js/view-key-intermediates.js?v=2026-09-10"></script>
+<script src="js/view-stagnant.js?v=2026-09-10"></script>
+<script src="js/view-packaging.js?v=2026-09-10"></script>
+<script src="js/view-qihold.js?v=2026-09-10"></script>
+<script src="js/view-procurement.js?v=2026-09-10"></script>
+<script src="js/ship-db-core.js?v=2026-09-10"></script>
+<script src="js/ship-db-timeline.js?v=2026-09-10"></script>
+<script src="js/ship-db-render.js?v=2026-09-10"></script>
+<script src="js/view-orders.js?v=2026-09-10"></script>
+<script src="js/view-other.js?v=2026-09-10"></script>
+<script src="js/import-parse.js?v=2026-09-10"></script>
+<script src="js/export.js?v=2026-09-10"></script>
+  <script src="js/folder-import.js?v=2026-09-10"></script>
+  <script src="js/data-sync.js?v=2026-09-10"></script>
+  <script src="js/auto-refresh.js?v=2026-09-10"></script>
+  <script src="js/app.js?v=2026-09-10"></script>
 </body>
 </html>

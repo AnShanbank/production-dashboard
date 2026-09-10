@@ -1,7 +1,8 @@
 async function exportData() {
   try {
     function escapeInlineJson(obj) {
-      return JSON.stringify(obj, null, 2)
+      // 紧凑 JSON：比 pretty-print 大约小一半，打开解析更快
+      return JSON.stringify(obj)
         .replace(/</g, '\\u003c')
         .replace(/>/g, '\\u003e')
         .replace(/&/g, '\\u0026')
@@ -16,6 +17,33 @@ async function exportData() {
       var path = String(url || '').split('?')[0];
       var parts = path.split('/');
       return parts[parts.length - 1] || '';
+    }
+    // Split so this file never contains the contiguous marker text (avoids self-match when re-exporting)
+    function storeExportBeginMark() { return '/* SCM_EXPORT_' + 'STORE_BEGIN */'; }
+    function storeExportEndMark() { return '/* SCM_EXPORT_' + 'STORE_END */'; }
+    function injectStoreSnapshot(html, dataJson) {
+      var begin = storeExportBeginMark();
+      var end = storeExportEndMark();
+      var b = html.indexOf(begin);
+      var e = b >= 0 ? html.indexOf(end, b + begin.length) : -1;
+      if (b >= 0 && e >= 0) {
+        return html.substring(0, b)
+          + begin + '\nwindow.__SCM_OFFLINE_HTML=true;\nconst store = ' + dataJson + ';\n' + end
+          + html.substring(e + end.length);
+      }
+      // Legacy fallback (dev page before markers): stop before enrich forEach, never use bare "  };"
+      var startNeedle = 'const store = load' + 'Store()';
+      var endNeedle = "['dept1','dept2'].forEach(function(k){ enrich" + "DeptWorkshopDetails(store[k]); });";
+      var s = html.indexOf(startNeedle);
+      var t = s >= 0 ? html.indexOf(endNeedle, s) : -1;
+      if (s >= 0 && t >= 0) {
+        return html.substring(0, s) + 'window.__SCM_OFFLINE_HTML=true;\nconst store = ' + dataJson + ';\n' + html.substring(t);
+      }
+      throw new Error('无法定位 store 初始化段落，请用 localhost 打开正式看板后再导出');
+    }
+
+    if (location.protocol === 'file:') {
+      throw new Error('请通过 http://localhost:5500 打开看板后再导出（file:// 无法读取本地脚本）');
     }
 
     // 离线导出已去掉 data.js，必须把关键模块写进 store 快照，否则库存页会缺「染颜料关键中间体」等块
@@ -45,13 +73,16 @@ async function exportData() {
       return src.indexOf('js/') === 0 || src.indexOf('./js/') === 0;
     });
 
-    var cssTexts = await Promise.all(cssLinks.map(function(link) {
+    // 已是离线单文件（脚本已内联）时允许只刷新 store 快照再导出
+    var alreadyOffline = cssLinks.length === 0 && localScripts.length === 0;
+
+    var cssTexts = alreadyOffline ? [] : await Promise.all(cssLinks.map(function(link) {
       return fetch(link.href).then(function(r) {
         if (!r.ok) throw new Error('读取样式失败: ' + link.getAttribute('href'));
         return r.text();
       });
     }));
-    var scriptPayloads = await Promise.all(localScripts.map(function(script) {
+    var scriptPayloads = alreadyOffline ? [] : await Promise.all(localScripts.map(function(script) {
       var srcAttr = script.getAttribute('src') || '';
       var name = basenameNoQuery(srcAttr);
       // 导出离线版不带本地调试探针
@@ -87,36 +118,45 @@ async function exportData() {
     var exportDrawerPanel = exportRoot.querySelector('#drawerPanel');
     if (exportDrawerPanel) exportDrawerPanel.removeAttribute('style');
 
-    // Inline local CSS: replace <link> with <style>
-    var exportCssLinks = Array.prototype.slice.call(exportRoot.querySelectorAll('link[rel="stylesheet"]')).filter(function(link) {
-      var href = link.getAttribute('href') || '';
-      return href.indexOf('css/') === 0 || href.indexOf('./css/') === 0;
-    });
-    exportCssLinks.forEach(function(link, idx) {
-      var styleEl = document.createElement('style');
-      styleEl.textContent = cssTexts[idx] || '';
-      if (link.parentNode) link.parentNode.replaceChild(styleEl, link);
-    });
+    if (!alreadyOffline) {
+      // Inline local CSS: replace <link> with <style>
+      var exportCssLinks = Array.prototype.slice.call(exportRoot.querySelectorAll('link[rel="stylesheet"]')).filter(function(link) {
+        var href = link.getAttribute('href') || '';
+        return href.indexOf('css/') === 0 || href.indexOf('./css/') === 0;
+      });
+      exportCssLinks.forEach(function(link, idx) {
+        var styleEl = document.createElement('style');
+        styleEl.textContent = cssTexts[idx] || '';
+        if (link.parentNode) link.parentNode.replaceChild(styleEl, link);
+      });
 
-    // Inline local JS modules (keep CDN scripts as-is)
-    var exportLocalScripts = Array.prototype.slice.call(exportRoot.querySelectorAll('script[src]')).filter(function(script) {
-      var src = script.getAttribute('src') || '';
-      if (src.indexOf('data.js') === 0) return false;
-      return src.indexOf('js/') === 0 || src.indexOf('./js/') === 0;
-    });
-    exportLocalScripts.forEach(function(script, idx) {
-      var payload = scriptPayloads[idx] || { code: '', name: '' };
-      if (payload.name === 'debug.js' || !payload.code) {
-        if (script.parentNode) script.parentNode.removeChild(script);
-        return;
-      }
-      var inline = document.createElement('script');
-      inline.textContent = sanitizeInlineScript(payload.code);
-      if (script.parentNode) script.parentNode.replaceChild(inline, script);
-    });
+      // Inline local JS modules (keep CDN scripts as-is)
+      var exportLocalScripts = Array.prototype.slice.call(exportRoot.querySelectorAll('script[src]')).filter(function(script) {
+        var src = script.getAttribute('src') || '';
+        if (src.indexOf('data.js') === 0) return false;
+        return src.indexOf('js/') === 0 || src.indexOf('./js/') === 0;
+      });
+      exportLocalScripts.forEach(function(script, idx) {
+        var payload = scriptPayloads[idx] || { code: '', name: '' };
+        if (payload.name === 'debug.js' || !payload.code) {
+          if (script.parentNode) script.parentNode.removeChild(script);
+          return;
+        }
+        var inline = document.createElement('script');
+        inline.textContent = sanitizeInlineScript(payload.code);
+        if (script.parentNode) script.parentNode.replaceChild(inline, script);
+      });
+    }
 
     var exportBody = exportRoot.querySelector('body');
     if (exportBody) {
+      // 刷新离线船样快照：去掉旧的 EXPORTED_SHIP_DB 再写入
+      Array.prototype.slice.call(exportBody.querySelectorAll('script')).forEach(function(sc) {
+        var t = sc.textContent || '';
+        if (t.indexOf('window.EXPORTED_SHIP_DB') === 0 || t.indexOf('window.EXPORTED_SHIP_DB =') === 0) {
+          if (sc.parentNode) sc.parentNode.removeChild(sc);
+        }
+      });
       var shipDbScript = document.createElement('script');
       shipDbScript.textContent = 'window.EXPORTED_SHIP_DB = ' + shipDbExportJson + ';';
       exportBody.appendChild(shipDbScript);
@@ -140,16 +180,7 @@ async function exportData() {
       );
     }
 
-    // Replace store initialization with inlined snapshot
-    var startMarker = 'const store = loadStore()';
-    var endMarker = '  };';
-    var startIdx = html.indexOf(startMarker);
-    if (startIdx >= 0) {
-      var endIdx = html.indexOf(endMarker, startIdx);
-      if (endIdx >= 0) {
-        html = html.substring(0, startIdx) + 'const store = ' + dataJson + ';' + html.substring(endIdx + endMarker.length);
-      }
-    }
+    html = injectStoreSnapshot(html, dataJson);
 
     var now = new Date();
     var day = now.toISOString().split('T')[0];

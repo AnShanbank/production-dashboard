@@ -575,6 +575,7 @@ function handleFileInp(idx, e) {
 }
 
 function processFile(idx, file) {
+  if (idx === 9) { processRawMaterialFile(file, 'rawSafeStock'); return; }
   if (idx === 8) { processRawMaterialFile(file, 'rawPlan'); return; }
   if (idx === 7) { processRawMaterialFile(file, 'rawStock'); return; }
   if (idx === 6) { processShipSampleFile(file); return; }

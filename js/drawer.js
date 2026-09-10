@@ -441,29 +441,45 @@ function buildDrawerDetail(type, dataStr){
       }
       if(!procItem) return '<p>未找到原料 '+escapeHtml(d.key||'')+' 的数据</p>';
       var meta4=procurementStatusMeta(procItem.status);
-      h='<h4>'+escapeHtml(procItem.key)+' — 原料详情</h4>';
+      h='';
+      if(typeof procRiskState!=='undefined' && procRiskState.fromRisk){
+        var backLabel=procRiskState.fromRisk==='follow'?'← 返回采购跟进':'← 返回风险列表';
+        h+='<p style="margin:0 0 12px"><button type="button" class="btn btn-sm" onclick="backToProcRiskList()">'+backLabel+'</button></p>';
+      }
+      h+='<h4>'+escapeHtml(procItem.key)+' — 原料监控</h4>';
       h+='<div style="font-size:12px;color:var(--text-dim);margin-bottom:10px">'+escapeHtml(procItem.name||'')+'</div>';
       h+='<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:12px">';
-      h+='<div style="background:var(--surface);border-radius:8px;padding:10px;text-align:center"><span style="font-size:11px;color:var(--text-dim)">SAP库存</span><br><strong style="font-size:18px;color:var(--primary)">'+fmt(procItem.available,2)+' 吨</strong></div>';
-      h+='<div style="background:var(--surface);border-radius:8px;padding:10px;text-align:center"><span style="font-size:11px;color:var(--text-dim)">计划库存</span><br><strong style="font-size:18px;color:var(--warning)">'+(procItem.planMatched?fmt(procItem.planInventory,2)+' 吨':'-')+'</strong></div>';
-      h+='<div style="background:var(--surface);border-radius:8px;padding:10px;text-align:center"><span style="font-size:11px;color:var(--text-dim)">采购计划</span><br><strong style="font-size:18px;color:var(--success)">'+(procItem.planMatched?fmt(procItem.purchasePlan,2)+' 吨':'-')+'</strong></div>';
+      h+='<div style="background:var(--surface);border-radius:8px;padding:10px;text-align:center"><span style="font-size:11px;color:var(--text-dim)">当前库存</span><br><strong style="font-size:18px;color:var(--primary)">'+fmt(procItem.available,2)+' 吨</strong></div>';
+      h+='<div style="background:var(--surface);border-radius:8px;padding:10px;text-align:center"><span style="font-size:11px;color:var(--text-dim)">安全库存</span><br><strong style="font-size:18px;color:var(--warning)">'+(procItem.constraintMatched||procItem.safeStockKg>0?fmt(procItem.safeStock,2)+' 吨':'-')+'</strong></div>';
+      h+='<div style="background:var(--surface);border-radius:8px;padding:10px;text-align:center"><span style="font-size:11px;color:var(--text-dim)">安全差额</span><br><strong style="font-size:18px;color:'+(Number(procItem.safeGap||0)<0?'var(--danger)':'var(--success)')+'">'+(procItem.safeGap!=null?fmt(procItem.safeGap,2)+' 吨':'-')+'</strong></div>';
       h+='</div>';
-      h+='<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:12px">';
-      h+='<div style="background:var(--surface);border-radius:8px;padding:10px;text-align:center"><span style="font-size:11px;color:var(--text-dim)">计划差额</span><br><strong style="font-size:18px;color:'+(Number(procItem.compareGap||0)<0?'var(--danger)':'var(--success)')+'">'+(procItem.planMatched?fmt(procItem.compareGap,2)+' 吨':'-')+'</strong></div>';
-      h+='<div style="background:var(--surface);border-radius:8px;padding:10px;text-align:center"><span style="font-size:11px;color:var(--text-dim)">安全差额</span><br><strong style="font-size:18px;color:'+(Number(procItem.safeGap||0)<0?'var(--warning)':'var(--success)')+'">'+(procItem.safeGap!=null?fmt(procItem.safeGap,2)+' 吨':'-')+'</strong></div>';
-      h+='<div style="background:var(--surface);border-radius:8px;padding:10px;text-align:center"><span style="font-size:11px;color:var(--text-dim)">状态</span><br><strong style="font-size:16px;color:'+meta4.color+'">'+escapeHtml(procItem.status)+'</strong></div>';
-      h+='</div>';
+      if(typeof attachRawFollowFields==='function' && typeof getRawFollowMonth==='function'){
+        attachRawFollowFields(procItem, getRawFollowMonth());
+        var fm=getRawFollowMonth();
+        h+='<div style="display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-bottom:12px">';
+        h+='<div style="background:var(--surface);border-radius:8px;padding:10px;text-align:center"><span style="font-size:11px;color:var(--text-dim)">'+fm+'月需求</span><br><strong style="font-size:16px">'+(procItem.followDemand!=null?fmt(procItem.followDemand,2)+' 吨':'-')+'</strong></div>';
+        h+='<div style="background:var(--surface);border-radius:8px;padding:10px;text-align:center"><span style="font-size:11px;color:var(--text-dim)">'+fm+'月采购计划</span><br><strong style="font-size:16px">'+(procItem.followPlan!=null?fmt(procItem.followPlan,2)+' 吨':'-')+'</strong></div>';
+        h+='</div>';
+      }
+      h+='<div style="margin-bottom:12px"><span style="display:inline-block;padding:2px 8px;border-radius:999px;background:'+meta4.bg+';color:'+meta4.color+';font-size:12px;font-weight:600">'+escapeHtml(procItem.status)+'</span>'+(procItem.exclusive?' <span style="margin-left:6px;color:var(--warning);font-size:12px">独家供应</span>':'')+'</div>';
       h+='<table><thead><tr><th>字段</th><th>值</th></tr></thead><tbody>';
       h+='<tr><td>物料编码</td><td>'+escapeHtml(ensureArray(procItem.materialCodes).join(' / ') || procItem.materialCode || '-')+'</td></tr>';
-      h+='<tr><td>库位/工厂</td><td>'+escapeHtml([ensureArray(procItem.locations).join(' / '), ensureArray(procItem.plants).join(' / ')].filter(function(x){ return !!x; }).join(' | ') || '-')+'</td></tr>';
+      h+='<tr><td>监控库位</td><td>'+escapeHtml(ensureArray(procItem.locations).join(' / ') || '-')+'</td></tr>';
+      h+='<tr><td>存放位置</td><td>'+escapeHtml(procItem.storagePlace || '-')+'</td></tr>';
       h+='<tr><td>供应商</td><td>'+escapeHtml(ensureArray(procItem.suppliers).join(' / ') || '-')+'</td></tr>';
-      h+='<tr><td>月需求</td><td>'+(procItem.planMatched?fmt(procItem.need,2)+' 吨':'-')+'</td></tr>';
-      h+='<tr><td>安全库存</td><td>'+(procItem.safeStockKg>0?fmt(procItem.safeStock,2)+' 吨':'-')+'</td></tr>';
-      h+='<tr><td>采购提前期</td><td>'+(procItem.purchaseLeadDays?fmt(procItem.purchaseLeadDays,0)+' 天':'-')+'</td></tr>';
+      h+='<tr><td>采购天数</td><td>'+(procItem.purchaseLeadDays?fmt(procItem.purchaseLeadDays,0)+' 天':'-')+'</td></tr>';
+      h+='<tr><td>最小来货量</td><td>'+(procItem.minOrder?fmt(procItem.minOrder,2)+' 吨':'-')+'</td></tr>';
+      h+='<tr><td>月均需求</td><td>'+(procItem.need?fmt(procItem.need,2)+' 吨':'-')+'</td></tr>';
+      h+='<tr><td>包装/规格</td><td>'+escapeHtml([procItem.packaging, procItem.spec].filter(Boolean).join(' / ') || '-')+'</td></tr>';
+      h+='<tr><td>与原油相关</td><td>'+(procItem.oilLinked?'是':'-')+'</td></tr>';
       h+='<tr><td>单价</td><td>'+(procItem.price?fmt(procItem.price,2):'-')+'</td></tr>';
       h+='<tr><td>备注</td><td>'+escapeHtml(procItem.remark || '-')+'</td></tr>';
       h+='</tbody></table>';
       return h;
+    }
+    if(t==='proc_risk_list'){
+      if(typeof buildProcRiskListHtml==='function') return buildProcRiskListHtml();
+      return '<p>原料风险明细加载失败</p>';
     }
     if(t==='inv_product'){
       var prods2=store.inv.products||[];

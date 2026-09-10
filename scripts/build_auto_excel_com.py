@@ -1310,13 +1310,17 @@ def build():
             clear_and_write(ws4, 2, 1, [], 20)
             print("  [INFO] ZMMR001 Z400/Z500 页签已清空，改由专项脚本维护")
 
-        print("  [INFO] 写入染颜料关键中间体（AABI / 中间体入库）...")
-        write_raw_sap_to_inv_sheet(
-            wb_inv, "AABI Z100", "(五)AABI Z100库存", find_latest_optional(EXPORT_DIR, "AABI_Z100_")
-        )
-        write_raw_sap_to_inv_sheet(
-            wb_inv, "AABI Z500", "(六)AABI Z500天正", find_latest_optional(EXPORT_DIR, "AABI_Z500_")
-        )
+        print("  [INFO] 写入染颜料关键中间体（AABI/BI / 中间体入库）...")
+        aabi_file = find_latest_optional(EXPORT_DIR, "AABI_")  # 排除 AABI_Z* 变体
+        if aabi_file:
+            write_raw_sap_to_inv_sheet(wb_inv, "AABI", "(五)AABI库存", aabi_file)
+        else:
+            write_raw_sap_to_inv_sheet(
+                wb_inv, "AABI Z100", "(五)AABI Z100库存", find_latest_optional(EXPORT_DIR, "AABI_Z100_")
+            )
+            write_raw_sap_to_inv_sheet(
+                wb_inv, "AABI Z500", "(六)AABI Z500天正", find_latest_optional(EXPORT_DIR, "AABI_Z500_")
+            )
         write_raw_sap_to_inv_sheet(
             wb_inv, "中间体入库", "(七)中间体入库", find_latest_optional(EXPORT_DIR, "CHANLIANG_INTER_")
         )

@@ -105,8 +105,9 @@ function getSourceFolderConfig(targetKey){
     inv: { sourceKey:'source:inv', label:'库存报表', prefix:'26年库存报表', autoSub:true },
     sc: { sourceKey:'source:sc', label:'供应链效率月看板', prefix:'事业部供应链各环节效率数据月看板' },
     shipSample: { sourceKey:'source:shipSample', label:'船样订单表', prefix:'船样' },
-    rawStock: { sourceKey:'source:rawStock', label:'原料库存明细', match:/^原料.*\.xlsx$/i, excludePattern:/(原料采购计划|库存报表)/i },
-    rawPlan: { sourceKey:'source:rawPlan', label:'原料采购计划', match:/原料采购计划/i }
+    rawStock: { sourceKey:'source:rawStock', label:'原料库存明细', match:/^(原料(?!安全库存|采购计划)|YUANLIAO_Z100).*\.xlsx$/i, excludePattern:/(原料采购计划|库存报表|安全库存)/i },
+    rawPlan: { sourceKey:'source:rawPlan', label:'原料采购计划', match:/原料采购计划/i },
+    rawSafeStock: { sourceKey:'source:rawSafeStock', label:'原料安全库存约束', match:/原料安全库存/i }
   };
   return map[targetKey] || null;
 }
@@ -144,7 +145,7 @@ function processRecognizedSourceFile(targetKey, file){
   if(targetKey === 'inv') return processInvFile(file);
   if(targetKey === 'sc') return processSCFile(file);
   if(targetKey === 'shipSample') return processShipSampleFile(file);
-  if(targetKey === 'rawStock' || targetKey === 'rawPlan') return processRawMaterialFile(file, targetKey);
+  if(targetKey === 'rawStock' || targetKey === 'rawPlan' || targetKey === 'rawSafeStock') return processRawMaterialFile(file, targetKey);
 }
 async function scanSingleSourceFolder(targetKey, forcePick){
   var cfg = getSourceFolderConfig(targetKey);
@@ -207,7 +208,7 @@ async function recognizeSourceFolder(targetKey){
   }
 }
 async function scanFolder(dirHandle) {
-  var found = { dept1: null, dept2: null, inv: null, sc: null, dept1Exception: null, dept2Exception: null, shipSample: null, rawStock: null, rawPlan: null };
+  var found = { dept1: null, dept2: null, inv: null, sc: null, dept1Exception: null, dept2Exception: null, shipSample: null, rawStock: null, rawPlan: null, rawSafeStock: null };
   var targets = [
     { key: 'dept1', dir: '制造一部', prefix: '生产中心运营看板', exclude: '制造二部', autoSub: true },
     { key: 'dept2', dir: '制造二部', prefix: '生产中心运营看板-制造二部', autoSub: true },
@@ -216,8 +217,9 @@ async function scanFolder(dirHandle) {
     { key: 'inv',   dir: '制造一部', prefix: '26年库存报表', autoSub: true },
     { key: 'sc',    dir: '物流',     prefix: '事业部供应链各环节效率数据月看板' },
     { key: 'shipSample', dir: 'SAP导出', prefix: '船样' },
-    { key: 'rawStock', dir: '采购数据', match: /^原料.*\.xlsx$/i, excludePattern: /(原料采购计划|库存报表)/i },
-    { key: 'rawPlan', dir: '采购数据', match: /原料采购计划/i }
+    { key: 'rawStock', dir: '采购数据', match: /^(原料(?!安全库存|采购计划)|YUANLIAO_Z100).*\.xlsx$/i, excludePattern: /(原料采购计划|库存报表|安全库存)/i },
+    { key: 'rawPlan', dir: '采购数据', match: /原料采购计划/i },
+    { key: 'rawSafeStock', dir: '采购数据', match: /原料安全库存/i }
   ];
   for (var t of targets) {
     try {
@@ -257,6 +259,7 @@ function applyFoundSourceFiles(found) {
   if (found.shipSample) { processShipSampleFile(found.shipSample); loaded.push('船样(' + (found.shipSample.name||'') + ')'); }
   if (found.rawStock) { processRawMaterialFile(found.rawStock, 'rawStock'); loaded.push('原料库存明细(' + (found.rawStock.name||'') + ')'); }
   if (found.rawPlan) { processRawMaterialFile(found.rawPlan, 'rawPlan'); loaded.push('原料采购计划(' + (found.rawPlan.name||'') + ')'); }
+  if (found.rawSafeStock) { processRawMaterialFile(found.rawSafeStock, 'rawSafeStock'); loaded.push('原料安全库存(' + (found.rawSafeStock.name||'') + ')'); }
   if (loaded.length > 0) {
     if (status) status.textContent = '已加载: ' + loaded.join(', ');
     if (typeof schedulePublishSharedStore === 'function') {

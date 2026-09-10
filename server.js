@@ -3,7 +3,7 @@ var os = require('os');
 var fs = require('fs');
 var path = require('path');
 var querystring = require('querystring');
-var { execSync, execFileSync } = require('child_process');
+var { execSync, execFileSync, spawn } = require('child_process');
 
 var PYTHON_BIN = process.env.PYTHON_BIN || '';
 var SHIP_ASSISTANT_DIR = path.join(__dirname, '订单匹配跟进助手');
@@ -1424,8 +1424,9 @@ var DATASOURCE_TARGETS = [
   { key: 'inv', dir: '制造一部', prefix: '26年库存报表', autoSub: true },
   { key: 'sc', dir: '物流', prefix: '事业部供应链各环节效率数据月看板' },
   { key: 'shipSample', dir: 'SAP导出', prefix: '船样' },
-  { key: 'rawStock', dir: '采购数据', match: /^原料.*\.xlsx$/i, excludePattern: /(原料采购计划|库存报表)/i },
-  { key: 'rawPlan', dir: '采购数据', match: /原料采购计划/i }
+  { key: 'rawStock', dir: '采购数据', match: /^(原料(?!安全库存|采购计划)|YUANLIAO_Z100).*\.xlsx$/i, excludePattern: /(原料采购计划|库存报表|安全库存)/i },
+  { key: 'rawPlan', dir: '采购数据', match: /原料采购计划/i },
+  { key: 'rawSafeStock', dir: '采购数据', match: /原料安全库存/i }
 ];
 
 function writeSharedStoreMeta(publishedAt) {
@@ -1627,7 +1628,7 @@ var BUILD_TIMEOUT_MS = 600000;
 var buildInProgress = false;
 
 var DATA_WATCH_SPECS = [
-  { dir: path.join(__dirname, '1.数据源', 'SAP导出'), re: /^(KUCUN|AABI_Z100|AABI_Z500|ZHONGJT|CHANLIANG_INTER|FAHUO|PINHUN|XIAOSHOU|CHANLIANG)_\d{4}\.XLSX$/i },
+  { dir: path.join(__dirname, '1.数据源', 'SAP导出'), re: /^(KUCUN|AABI|AABI_Z100|AABI_Z500|YUANLIAO_Z100|ZHONGJT|CHANLIANG_INTER|FAHUO|PINHUN|XIAOSHOU|CHANLIANG)_\d{4}\.XLSX$/i },
   { dir: path.join(__dirname, '1.数据源', '制造一部', 'auto'), re: /_auto\.xlsx$/i },
   { dir: path.join(__dirname, '1.数据源', '制造二部', 'auto'), re: /_auto\.xlsx$/i }
 ];
@@ -1736,6 +1737,34 @@ function runBuildDataJs() {
   }
 }
 
+// 后台跑 build-data，避免 execSync 卡死整个 HTTP 服务（页面/静态资源一并无响应）
+function startBuildDataJsBackground() {
+  if (isDataBuildLocked()) {
+    var busyErr = new Error('build-data.js 正在运行');
+    busyErr.code = 'EBUSY';
+    throw busyErr;
+  }
+  buildInProgress = true;
+  try {
+    fs.writeFileSync(BUILD_LOCK_PATH, new Date().toISOString(), 'utf8');
+  } catch (eLock) {}
+  var child = spawn(process.execPath, ['build-data.js'], {
+    cwd: __dirname,
+    windowsHide: true,
+    stdio: 'ignore',
+    detached: true
+  });
+  child.unref();
+  child.on('exit', function() {
+    buildInProgress = false;
+    try { fs.unlinkSync(BUILD_LOCK_PATH); } catch (eUnlock) {}
+  });
+  child.on('error', function() {
+    buildInProgress = false;
+    try { fs.unlinkSync(BUILD_LOCK_PATH); } catch (eUnlock) {}
+  });
+}
+
 function handleDataMeta(res) {
   try {
     sendJson(res, 200, getDataBuildMeta());
@@ -1773,15 +1802,15 @@ var server = http.createServer(function(req, res) {
     return;
   }
 
-  // API: refresh data
+  // API: refresh data（异步构建：立即返回 busy，前端轮询 /api/data-meta）
   if (url === '/api/refresh' && method === 'GET') {
     try {
       if (isDataBuildLocked()) {
         sendJson(res, 409, { ok: false, busy: true, meta: getDataBuildMeta() });
         return;
       }
-      var output = runBuildDataJs();
-      sendJson(res, 200, { ok: true, output: output, meta: getDataBuildMeta() });
+      startBuildDataJsBackground();
+      sendJson(res, 409, { ok: false, busy: true, started: true, meta: getDataBuildMeta() });
     } catch (e) {
       if (e && e.code === 'EBUSY') {
         sendJson(res, 409, { ok: false, busy: true, meta: getDataBuildMeta() });
