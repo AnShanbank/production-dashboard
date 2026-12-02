@@ -2,6 +2,7 @@ var http = require('http');
 var os = require('os');
 var fs = require('fs');
 var path = require('path');
+var zlib = require('zlib');
 var querystring = require('querystring');
 var { execSync, execFileSync, spawn } = require('child_process');
 
@@ -175,9 +176,33 @@ function handleShipDefaultSource(res) {
   sendJson(res, 200, { ok: true, file: getLatestShipSourceFile() });
 }
 
-function sendJson(res, statusCode, payload) {
-  res.writeHead(statusCode, { 'Content-Type': 'application/json; charset=utf-8' });
-  res.end(JSON.stringify(payload));
+function clientAcceptsGzip(req) {
+  if (!req) return false;
+  return String(req.headers['accept-encoding'] || '').toLowerCase().indexOf('gzip') >= 0;
+}
+
+function sendBuffer(req, res, statusCode, headers, body) {
+  var buf = Buffer.isBuffer(body) ? body : Buffer.from(body);
+  var ct = String((headers && headers['Content-Type']) || '');
+  if (buf.length > 1024 && clientAcceptsGzip(req) && /text\/|javascript|json|charset=utf-8/i.test(ct)) {
+    try {
+      var compressed = zlib.gzipSync(buf, { level: 6 });
+      var outHeaders = Object.assign({}, headers, {
+        'Content-Encoding': 'gzip',
+        'Content-Length': compressed.length,
+        'Vary': 'Accept-Encoding'
+      });
+      res.writeHead(statusCode, outHeaders);
+      res.end(compressed);
+      return;
+    } catch (gzipErr) {}
+  }
+  res.writeHead(statusCode, headers);
+  res.end(buf);
+}
+
+function sendJson(res, statusCode, payload, req) {
+  sendBuffer(req, res, statusCode, { 'Content-Type': 'application/json; charset=utf-8' }, JSON.stringify(payload));
 }
 
 function sendError(res, error, output) {
@@ -198,6 +223,54 @@ function readJsonBody(req, callback) {
       callback(null, body ? JSON.parse(body) : {});
     } catch (error) {
       callback(error);
+    }
+  });
+}
+
+function handleSopExportHr(req, res) {
+  readJsonBody(req, function(err, body) {
+    if (err) {
+      sendError(res, err);
+      return;
+    }
+    try {
+      var workDir = path.join(__dirname, '供应链流程', '_work');
+      if (!fs.existsSync(workDir)) fs.mkdirSync(workDir, { recursive: true });
+      var tmpIn = path.join(workDir, 'sop_export_in.json');
+      var tmpOut = path.join(workDir, 'sop_export_out.xlsx');
+      fs.writeFileSync(tmpIn, JSON.stringify(body || {}), 'utf8');
+      var script = path.join(__dirname, '供应链流程', 'scripts', 'export_sop_hr_xlsx.py');
+      var pyCmds = PYTHON_BIN
+        ? [{ command: PYTHON_BIN, extraArgs: [] }]
+        : PYTHON_CANDIDATES;
+      var lastErr = null;
+      var ok = false;
+      for (var i = 0; i < pyCmds.length; i++) {
+        try {
+          var args = (pyCmds[i].extraArgs || []).concat([script, tmpIn, tmpOut]);
+          execFileSync(pyCmds[i].command, args, {
+            cwd: __dirname,
+            encoding: 'utf-8',
+            timeout: 120000,
+            windowsHide: true
+          });
+          ok = true;
+          break;
+        } catch (e) {
+          lastErr = e;
+        }
+      }
+      if (!ok) throw lastErr || new Error('Python 导出失败');
+      var buf = fs.readFileSync(tmpOut);
+      var filename = encodeURIComponent((body && body.filename) || '事业部SOP工作指导.xlsx');
+      res.writeHead(200, {
+        'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        'Content-Disposition': "attachment; filename*=UTF-8''" + filename,
+        'Content-Length': buf.length
+      });
+      res.end(buf);
+    } catch (e) {
+      sendError(res, e);
     }
   });
 }
@@ -887,6 +960,43 @@ function handleQiHold(req, res) {
   }
 }
 
+function handleBlendProgress(req, res) {
+  try {
+    var query = querystring.parse((req.url.split('?')[1] || ''));
+    var days = String(query.days != null ? query.days : '30');
+    var includeDone = String(query.all || query.include_done || '') === '1'
+      || String(query.all || query.include_done || '').toLowerCase() === 'true';
+    var pinhun = query.pinhun ? resolveRepoPath(String(query.pinhun)) : '';
+    var chanliang = query.chanliang ? resolveRepoPath(String(query.chanliang)) : '';
+    if (pinhun && !fs.existsSync(pinhun)) {
+      sendJson(res, 404, { ok: false, error: '未找到 PINHUN 文件: ' + pinhun });
+      return;
+    }
+    if (chanliang && !fs.existsSync(chanliang)) {
+      sendJson(res, 404, { ok: false, error: '未找到 CHANLIANG 文件: ' + chanliang });
+      return;
+    }
+    var scriptPath = path.join(__dirname, 'scripts', 'blend_progress.py');
+    if (!fs.existsSync(scriptPath)) {
+      sendJson(res, 500, { ok: false, error: '缺少 scripts/blend_progress.py' });
+      return;
+    }
+    var args = [scriptPath, __dirname, '--days', days];
+    if (includeDone) args.push('--all');
+    if (pinhun) args.push('--pinhun', pinhun);
+    if (chanliang) args.push('--chanliang', chanliang);
+    var output = runShipPython(args, 180000);
+    var result = parseShipPythonJson(output) || {};
+    if (result.ok === false && result.error) {
+      sendJson(res, 200, { ok: false, error: result.error, result: result });
+      return;
+    }
+    sendJson(res, 200, { ok: true, result: result });
+  } catch (e) {
+    sendError(res, e);
+  }
+}
+
 function getPackagingUnifyScript() {
   return [
     'import json, sys',
@@ -1147,6 +1257,74 @@ function handleShipQualityQuery(req, res) {
       meta: data.meta || {},
       error: data.error || ''
     });
+  } catch (e) {
+    sendError(res, e);
+  }
+}
+
+
+function getShipSpcScript(mode) {
+  return [
+    'import json, sqlite3, sys',
+    'if hasattr(sys.stdout, "reconfigure"): sys.stdout.reconfigure(encoding="utf-8")',
+    'from pathlib import Path',
+    'db_path = sys.argv[1]',
+    'mode = sys.argv[2] if len(sys.argv) > 2 else "summary"',
+    'tone = sys.argv[3] if len(sys.argv) > 3 else "dilution"',
+    'product = sys.argv[4] if len(sys.argv) > 4 else ""',
+    'workshop = sys.argv[5] if len(sys.argv) > 5 else ""',
+    'date_from = sys.argv[6] if len(sys.argv) > 6 else ""',
+    'date_to = sys.argv[7] if len(sys.argv) > 7 else ""',
+    'metric = sys.argv[8] if len(sys.argv) > 8 else ""',
+    'limit = sys.argv[9] if len(sys.argv) > 9 else "200"',
+    'src_dir = Path(sys.argv[10]) if len(sys.argv) > 10 else Path(".")',
+    'stage = sys.argv[11] if len(sys.argv) > 11 else "finished"',
+    'if str(src_dir) not in sys.path: sys.path.insert(0, str(src_dir))',
+    'from ship_assistant.quality_link import ensure_quality_tables',
+    'from ship_assistant.spc_capability import query_spc_summary, query_spc_series, query_spc_alerts, query_spc_detail_rows, list_specs',
+    'conn = sqlite3.connect(db_path)',
+    'conn.row_factory = sqlite3.Row',
+    'ensure_quality_tables(conn)',
+    'if mode == "series":',
+    '    data = query_spc_series(conn, product=product, metric=metric or "strength_dilution", tone=tone, workshop=workshop, date_from=date_from, date_to=date_to, stage=stage or "finished")',
+    'elif mode == "alerts":',
+    '    data = query_spc_alerts(conn, tone=tone, product=product, workshop=workshop, date_from=date_from, date_to=date_to, limit=int(limit or 200), stage=stage or "finished")',
+    'elif mode == "rows":',
+    '    data = query_spc_detail_rows(conn, product=product, tone=tone, workshop=workshop, date_from=date_from, date_to=date_to, limit=int(limit or 2000), stage=stage or "finished")',
+    'elif mode == "specs":',
+    '    data = {"ok": True, **list_specs(tone)}',
+    'else:',
+    '    data = query_spc_summary(conn, tone=tone, product=product, workshop=workshop, date_from=date_from, date_to=date_to, metric=metric, stage=stage or "finished")',
+    'print(json.dumps(data, ensure_ascii=False))'
+  ].join('\n');
+}
+
+function handleShipSpcQuery(req, res, mode) {
+  try {
+    if (!fs.existsSync(SHIP_MAIN_DB)) {
+      sendJson(res, 200, { ok: true, products: [], alerts: [], rows: [], summary: { product_count: 0, batch_count: 0 }, points: [] });
+      return;
+    }
+    var query = querystring.parse((req.url.split('?')[1] || ''));
+    var tone = query.tone ? String(query.tone) : 'dilution';
+    var product = query.product ? String(query.product) : '';
+    var workshop = query.workshop ? String(query.workshop) : '';
+    var dateFrom = query.date_from ? String(query.date_from) : '';
+    var dateTo = query.date_to ? String(query.date_to) : '';
+    var metric = query.metric ? String(query.metric) : '';
+    var limit = query.limit ? String(query.limit) : (mode === 'rows' ? '2000' : '200');
+    var stage = query.stage ? String(query.stage) : 'finished';
+    var srcDir = path.join(__dirname, '订单匹配跟进助手', 'src');
+    var output = runShipPython(
+      ['-c', getShipSpcScript(mode), SHIP_MAIN_DB, mode || 'summary', tone, product, workshop, dateFrom, dateTo, metric, limit, srcDir, stage],
+      mode === 'alerts' ? 120000 : 60000
+    );
+    var data = parseShipPythonJson(output) || {};
+    if (data.ok === false) {
+      sendJson(res, 400, data);
+      return;
+    }
+    sendJson(res, 200, Object.assign({ ok: true }, data));
   } catch (e) {
     sendError(res, e);
   }
@@ -1452,8 +1630,38 @@ function readSharedStorePublishedAt() {
 }
 
 function extractDatasourceMMDD(name) {
-  var m = String(name || '').match(/(?:26)?(0[1-9]|1[0-2])([0-3][0-9])/);
+  var s = String(name || '');
+  var m = s.match(/(20\d{2})[.\-_]?((0[1-9]|1[0-2]))[.\-_]?([0-3]\d)/);
+  if (m) return m[2] + m[4];
+  m = s.match(/(?:^|[^\d])(\d{2})(0[1-9]|1[0-2])([0-3]\d)(?:[^\d]|$)/);
+  if (m) return m[2] + m[3];
+  m = s.match(/(?:^|[^\d])(0[1-9]|1[0-2])([0-3]\d)(?:[^\d]|$)/);
   return m ? (m[1] + m[2]) : '';
+}
+
+function parseDatasourceMonthFromName(name) {
+  var mmdd = extractDatasourceMMDD(name);
+  if (!mmdd) return 0;
+  var month = Number(String(mmdd).slice(0, 2)) || 0;
+  return (month >= 1 && month <= 12) ? month : 0;
+}
+
+/** 与 build-data 一致：日历月 + 生产运行计划目录最大月 */
+function resolveDatasourceManualGateMonth() {
+  var todayMonth = new Date().getMonth() + 1;
+  var runRoot = path.join(DATASOURCE_ROOT, '生产运行计划');
+  var latestRun = 0;
+  try {
+    if (fs.existsSync(runRoot) && fs.statSync(runRoot).isDirectory()) {
+      fs.readdirSync(runRoot, { withFileTypes: true }).forEach(function(ent) {
+        if (!ent.isDirectory()) return;
+        var m = String(ent.name || '').match(/(\d{1,2})\s*月/);
+        var month = m ? Number(m[1]) : 0;
+        if (month >= 1 && month <= 12 && month > latestRun) latestRun = month;
+      });
+    }
+  } catch (e) {}
+  return Math.max(todayMonth, latestRun || 0);
 }
 
 function isAutoLikeDatasourceName(name) {
@@ -1524,6 +1732,18 @@ function handleDatasourceLatest(res, query) {
       if (target.autoSub) pool = pool.concat(listDatasourceExcelFiles(path.join(dirAbs, 'auto')));
       var best = pickBestDatasourceFile(pool, target);
       if (!best) return;
+      // 一部/二部手工补充：落后于门控月则不返回，避免一键刷新把上月表盖进看板
+      if (target.manualOnly) {
+        var manualMonth = parseDatasourceMonthFromName(best.name);
+        var gateMonth = resolveDatasourceManualGateMonth();
+        if (manualMonth > 0 && gateMonth > 0 && manualMonth < gateMonth) {
+          console.warn(
+            '[datasource-latest] 跳过过期手工补充 ' + target.key + ': ' + best.name +
+            '（' + manualMonth + '月 < 门控' + gateMonth + '月）'
+          );
+          return;
+        }
+      }
       files.push({
         key: target.key,
         name: best.name,
@@ -1573,7 +1793,7 @@ function handleDatasourceFile(res, query) {
   }
 }
 
-function handleSharedStoreGet(res, query) {
+function handleSharedStoreGet(req, res, query) {
   try {
     if (query && (query.meta === '1' || query.meta === 'true')) {
       var publishedAt = readSharedStorePublishedAt();
@@ -1581,20 +1801,15 @@ function handleSharedStoreGet(res, query) {
         ok: true,
         hasStore: !!publishedAt || fs.existsSync(SHARED_STORE_PATH),
         publishedAt: publishedAt
-      });
+      }, req);
       return;
     }
     if (!fs.existsSync(SHARED_STORE_PATH)) {
-      sendJson(res, 200, { ok: true, store: null, publishedAt: '' });
+      sendJson(res, 200, { ok: true, store: null, publishedAt: '' }, req);
       return;
     }
     var raw = fs.readFileSync(SHARED_STORE_PATH, 'utf8');
-    var storeData = JSON.parse(raw);
-    sendJson(res, 200, {
-      ok: true,
-      store: storeData,
-      publishedAt: storeData && storeData._publishedAt || ''
-    });
+    sendBuffer(req, res, 200, { 'Content-Type': 'application/json; charset=utf-8' }, raw);
   } catch (e) {
     sendError(res, e);
   }
@@ -1627,10 +1842,83 @@ var BUILD_LOCK_PATH = path.join(__dirname, '.build-data.lock');
 var BUILD_TIMEOUT_MS = 600000;
 var buildInProgress = false;
 
+var DEPLOY_CLOUD_JS = path.join(__dirname, 'cloudbase', 'deploy-hosting.js');
+var deployCloudInProgress = false;
+var deployCloudLast = null; // { ok, at, builtAt, message, logTail }
+
+function getDataJsBuiltAt() {
+  try {
+    var text = fs.readFileSync(DATA_JS_PATH, 'utf8');
+    var m = text.match(/"_builtAt"\s*:\s*"([^"]+)"/) || text.match(/_builtAt['"]?\s*[:=]\s*['"]([^'"]+)['"]/);
+    return m ? m[1] : '';
+  } catch (e) {
+    return '';
+  }
+}
+
+function getDeployCloudStatus() {
+  return {
+    busy: !!deployCloudInProgress,
+    last: deployCloudLast,
+    builtAt: getDataJsBuiltAt(),
+    url: 'https://satisfaction-portal-d0bjcfbf4087-1468353816.tcloudbaseapp.com/scm/'
+  };
+}
+
+function startDeployCloudBackground() {
+  if (deployCloudInProgress) {
+    var busyErr = new Error('云端部署正在进行');
+    busyErr.code = 'EBUSY';
+    throw busyErr;
+  }
+  if (!fs.existsSync(DEPLOY_CLOUD_JS)) {
+    throw new Error('找不到 cloudbase/deploy-hosting.js');
+  }
+  deployCloudInProgress = true;
+  var chunks = [];
+  var child = spawn(process.execPath, [DEPLOY_CLOUD_JS], {
+    cwd: __dirname,
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+  function onChunk(buf) {
+    chunks.push(Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf || ''), 'utf8'));
+  }
+  if (child.stdout) child.stdout.on('data', onChunk);
+  if (child.stderr) child.stderr.on('data', onChunk);
+  child.on('exit', function (code) {
+    deployCloudInProgress = false;
+    var log = Buffer.concat(chunks).toString('utf8');
+    var ok = code === 0;
+    deployCloudLast = {
+      ok: ok,
+      code: code,
+      at: new Date().toISOString(),
+      builtAt: getDataJsBuiltAt(),
+      message: ok ? '云端 /scm/ 部署完成' : ('部署失败 exit=' + code),
+      logTail: log.slice(-4000)
+    };
+    console.log(ok ? '[deploy-cloud] 完成' : '[deploy-cloud] 失败', code);
+  });
+  child.on('error', function (err) {
+    deployCloudInProgress = false;
+    deployCloudLast = {
+      ok: false,
+      code: -1,
+      at: new Date().toISOString(),
+      builtAt: getDataJsBuiltAt(),
+      message: '无法启动部署：' + ((err && err.message) || err),
+      logTail: ''
+    };
+  });
+}
+
 var DATA_WATCH_SPECS = [
   { dir: path.join(__dirname, '1.数据源', 'SAP导出'), re: /^(KUCUN|AABI|AABI_Z100|AABI_Z500|YUANLIAO_Z100|ZHONGJT|CHANLIANG_INTER|FAHUO|PINHUN|XIAOSHOU|CHANLIANG)_\d{4}\.XLSX$/i },
   { dir: path.join(__dirname, '1.数据源', '制造一部', 'auto'), re: /_auto\.xlsx$/i },
-  { dir: path.join(__dirname, '1.数据源', '制造二部', 'auto'), re: /_auto\.xlsx$/i }
+  { dir: path.join(__dirname, '1.数据源', '制造二部', 'auto'), re: /_auto\.xlsx$/i },
+  // 物流销售表：早间常在 SAP/auto 补建之后才落入，必须单独监视，否则日推会整项省略销售/发货
+  { dir: path.join(__dirname, '1.数据源', '物流'), re: /事业部供应链各环节效率数据月看板.*\.xlsx$/i, kind: 'sc' }
 ];
 
 function safeFileMtimeMs(filePath) {
@@ -1644,6 +1932,7 @@ function safeFileMtimeMs(filePath) {
 function scanLatestSourceMtime() {
   var max = 0;
   var latestName = '';
+  var latestKind = '';
   DATA_WATCH_SPECS.forEach(function(spec) {
     if (!fs.existsSync(spec.dir)) return;
     fs.readdirSync(spec.dir).forEach(function(name) {
@@ -1655,11 +1944,12 @@ function scanLatestSourceMtime() {
         if (st.mtimeMs > max) {
           max = st.mtimeMs;
           latestName = name;
+          latestKind = spec.kind || '';
         }
       } catch (e2) {}
     });
   });
-  return { mtimeMs: max, latestName: latestName };
+  return { mtimeMs: max, latestName: latestName, latestKind: latestKind };
 }
 
 function parseDataJsBuiltAt() {
@@ -1698,8 +1988,20 @@ function getDataBuildMeta() {
       autoMtime = Math.max(autoMtime, safeFileMtimeMs(path.join(autoDir, name)));
     });
   }
-  // auto 看板/库存报表就绪后再触发补建，避免 SAP 已导完但 Excel 还在生成时抢跑
-  var pipelineReady = autoMtime > 0 && autoMtime >= source.mtimeMs - 60000;
+  var kucunMtime = 0;
+  var sapDir = path.join(__dirname, '1.数据源', 'SAP导出');
+  if (fs.existsSync(sapDir)) {
+    fs.readdirSync(sapDir).forEach(function(name) {
+      if (name.indexOf('~$') === 0 || !/^KUCUN_/i.test(name)) return;
+      kucunMtime = Math.max(kucunMtime, safeFileMtimeMs(path.join(sapDir, name)));
+    });
+  }
+  // 库存已直读 KUCUN：有新版 KUCUN 即可补建；其余模块仍等 auto 看板就绪（避免 SAP 已导完但 Excel 还在生成时抢跑）
+  var kucunReady = kucunMtime > 0 && kucunMtime > dataMtime + 3000;
+  var autoPipelineReady = autoMtime > 0 && autoMtime >= source.mtimeMs - 60000;
+  // 物流销售表可独立触发补建：不要求与 auto/KUCUN 同批到达（早间常见「先 SAP 后物流」）
+  var scOnlyReady = source.latestKind === 'sc' && source.mtimeMs > dataMtime + 3000;
+  var pipelineReady = kucunReady || autoPipelineReady || scOnlyReady;
   var needsRebuild = pipelineReady && source.mtimeMs > dataMtime + 3000;
   return {
     ok: true,
@@ -1707,6 +2009,7 @@ function getDataBuildMeta() {
     dataMtime: dataMtime,
     latestSourceMtime: source.mtimeMs,
     latestSourceName: source.latestName,
+    latestSourceKind: source.latestKind || '',
     latestAutoMtime: autoMtime,
     pipelineReady: pipelineReady,
     needsRebuild: needsRebuild,
@@ -1773,6 +2076,377 @@ function handleDataMeta(res) {
   }
 }
 
+/** 服务端主动补建：不依赖有人打开浏览器触发 data-sync */
+function maybeAutoRebuildDataJs(trigger) {
+  try {
+    var meta = getDataBuildMeta();
+    if (!meta.needsRebuild || meta.building) return meta;
+    console.log('[auto-rebuild] 检测到新数据源，后台生成 data.js ←', meta.latestSourceName, '(' + (trigger || 'server-auto') + ')');
+    startBuildDataJsBackground();
+    return getDataBuildMeta();
+  } catch (e) {
+    if (e && e.code === 'EBUSY') return getDataBuildMeta();
+    console.warn('[auto-rebuild]', e && e.message ? e.message : e);
+    return null;
+  }
+}
+
+var AUTO_REBUILD_INTERVAL_MS = 60000;
+
+// --- Local AI (LM Studio proxy + 看板查数) ---
+var LMSTUDIO_BASE = process.env.LMSTUDIO_BASE || 'http://127.0.0.1:1234/v1';
+var LMSTUDIO_MODEL = process.env.LMSTUDIO_MODEL || 'qwen2.5-1.5b-instruct';
+var dashboardStoreCache = { data: null, mtime: 0, source: '' };
+
+function httpJsonRequest(urlStr, options, postBody) {
+  options = options || {};
+  return new Promise(function(resolve, reject) {
+    var urlObj = new URL(urlStr);
+    var lib = urlObj.protocol === 'https:' ? require('https') : require('http');
+    var bodyStr = postBody != null ? JSON.stringify(postBody) : null;
+    var reqOpts = {
+      hostname: urlObj.hostname,
+      port: urlObj.port || (urlObj.protocol === 'https:' ? 443 : 80),
+      path: urlObj.pathname + (urlObj.search || ''),
+      method: options.method || (bodyStr ? 'POST' : 'GET'),
+      headers: Object.assign({}, options.headers || {}),
+      timeout: options.timeout || 120000
+    };
+    if (bodyStr) {
+      reqOpts.headers['Content-Type'] = 'application/json; charset=utf-8';
+      reqOpts.headers['Content-Length'] = Buffer.byteLength(bodyStr);
+    }
+    var req = lib.request(reqOpts, function(upstreamRes) {
+      var chunks = [];
+      upstreamRes.on('data', function(c) { chunks.push(c); });
+      upstreamRes.on('end', function() {
+        var text = Buffer.concat(chunks).toString('utf8');
+        try {
+          resolve({
+            ok: upstreamRes.statusCode >= 200 && upstreamRes.statusCode < 300,
+            status: upstreamRes.statusCode,
+            data: JSON.parse(text || '{}'),
+            text: text
+          });
+        } catch (parseErr) {
+          resolve({
+            ok: false,
+            status: upstreamRes.statusCode,
+            data: null,
+            text: text,
+            parseError: parseErr.message
+          });
+        }
+      });
+    });
+    req.on('error', reject);
+    req.on('timeout', function() {
+      req.destroy();
+      reject(new Error('timeout'));
+    });
+    if (bodyStr) req.write(bodyStr);
+    req.end();
+  });
+}
+
+function loadDashboardStore() {
+  try {
+    if (fs.existsSync(SHARED_STORE_PATH)) {
+      var sharedMtime = fs.statSync(SHARED_STORE_PATH).mtimeMs;
+      if (dashboardStoreCache.data && dashboardStoreCache.mtime === sharedMtime && dashboardStoreCache.source === 'shared') {
+        return dashboardStoreCache.data;
+      }
+      var sharedData = JSON.parse(fs.readFileSync(SHARED_STORE_PATH, 'utf8'));
+      dashboardStoreCache = { data: sharedData, mtime: sharedMtime, source: 'shared' };
+      return sharedData;
+    }
+    if (fs.existsSync(DATA_JS_PATH)) {
+      var dataMtime = fs.statSync(DATA_JS_PATH).mtimeMs;
+      if (dashboardStoreCache.data && dashboardStoreCache.mtime === dataMtime && dashboardStoreCache.source === 'datajs') {
+        return dashboardStoreCache.data;
+      }
+      var fakeWindow = {};
+      eval(fs.readFileSync(DATA_JS_PATH, 'utf8').replace('window.INITIAL_DATA', 'fakeWindow.INITIAL_DATA'));
+      var initialData = fakeWindow.INITIAL_DATA || null;
+      dashboardStoreCache = { data: initialData, mtime: dataMtime, source: 'datajs' };
+      return initialData;
+    }
+  } catch (e) {
+    return null;
+  }
+  return null;
+}
+
+function normalizeAiMaterialCode(code) {
+  return String(code || '').trim().toUpperCase().replace(/[\s\-_]+/g, '');
+}
+
+function findInventoryProducts(store) {
+  var inv = store && store.inv;
+  if (!inv) return [];
+  return (inv.dyeProducts || []).concat(inv.interProducts || []).concat(inv.products || []);
+}
+
+function formatInventoryHit(store, hit) {
+  if (!hit) return { ok: false, error: '未找到物料' };
+  var ki = store.keyIntermediates && store.keyIntermediates.items;
+  var kiCode = normalizeAiMaterialCode(hit.code);
+  if (ki && ki[kiCode]) {
+    var item = ki[kiCode];
+    return {
+      ok: true,
+      source: 'keyIntermediates',
+      code: kiCode,
+      stock: item.stock,
+      avail: item.avail,
+      qi: item.qi,
+      unit: (store.keyIntermediates && store.keyIntermediates.unit) || '吨',
+      builtAt: store._builtAt || store._publishedAt || parseDataJsBuiltAt() || null
+    };
+  }
+  var d = hit.deep || {};
+  var z = d.zmmr || {};
+  return {
+    ok: true,
+    source: 'store.inv',
+    code: hit.code,
+    name: hit.name || '',
+    totalStock: d.totalStock,
+    matchStock: z.matchVisible != null ? z.matchVisible : d.finishedStock,
+    available: z.available != null ? z.available : d.finishedAvail,
+    qc: d.finishedQc,
+    freeze: d.freeze,
+    sdOccupy: z.sdOccupy,
+    unit: '吨',
+    builtAt: store._builtAt || store._publishedAt || parseDataJsBuiltAt() || null,
+    note: '数字来自看板 store，口径：匹配库存/真正可用见 docs/AI接入指南.md'
+  };
+}
+
+function queryInventoryByCode(store, rawQuery) {
+  var q = normalizeAiMaterialCode(rawQuery);
+  if (!q) return { ok: false, error: 'empty query' };
+  var products = findInventoryProducts(store);
+  var hit = null;
+  products.forEach(function(p) {
+    if (hit) return;
+    if (normalizeAiMaterialCode(p.code) === q) hit = p;
+  });
+  if (hit) return formatInventoryHit(store, hit);
+  var ki = store.keyIntermediates && store.keyIntermediates.items;
+  if (ki && ki[q]) return formatInventoryHit(store, { code: q });
+  return { ok: false, error: '未找到物料: ' + q };
+}
+
+function searchInventory(store, rawQuery) {
+  var qText = String(rawQuery || '').trim();
+  if (!qText) return { ok: false, error: '请输入物料编码或品名' };
+  var exact = queryInventoryByCode(store, qText);
+  if (exact.ok) return exact;
+  var qUpper = qText.toUpperCase();
+  var qNorm = normalizeAiMaterialCode(qText);
+  var hits = [];
+  var seen = {};
+  function pushHit(prod) {
+    if (!prod) return;
+    var key = normalizeAiMaterialCode(prod.code);
+    if (!key || seen[key]) return;
+    seen[key] = true;
+    hits.push(prod);
+  }
+  findInventoryProducts(store).forEach(function(p) {
+    var code = normalizeAiMaterialCode(p.code);
+    var name = String(p.name || '').toUpperCase();
+    if (code.indexOf(qNorm) >= 0 || name.indexOf(qUpper) >= 0) pushHit(p);
+  });
+  var map = store.materialNameMap || {};
+  Object.keys(map).forEach(function(code) {
+    var entry = map[code];
+    var pname = typeof entry === 'string' ? entry : (entry.product_name || entry.name || '');
+    if (normalizeAiMaterialCode(code).indexOf(qNorm) >= 0 || String(pname).toUpperCase().indexOf(qUpper) >= 0) {
+      var prod = findInventoryProducts(store).find(function(p) {
+        return normalizeAiMaterialCode(p.code) === normalizeAiMaterialCode(code);
+      });
+      if (prod) pushHit(prod);
+    }
+  });
+  if (hits.length === 1) return formatInventoryHit(store, hits[0]);
+  if (hits.length > 1) {
+    return {
+      ok: true,
+      multiple: true,
+      count: hits.length,
+      matches: hits.slice(0, 10).map(function(p) {
+        return { code: p.code, name: p.name || '' };
+      }),
+      note: '匹配到多个物料，请指定编码'
+    };
+  }
+  return { ok: false, error: '未找到物料: ' + qText };
+}
+
+function buildAiBriefContext(store) {
+  if (!store) return { ok: false, error: '无看板数据，请先导入或刷新数据' };
+  var now = new Date();
+  function pad(n) { return String(n).padStart(2, '0'); }
+  var stamp = now.getFullYear() + '-' + pad(now.getMonth() + 1) + '-' + pad(now.getDate()) + ' '
+    + pad(now.getHours()) + ':' + pad(now.getMinutes());
+  var deviatingWorkshops = [];
+  ['dept1', 'dept2'].forEach(function(deptKey) {
+    var dept = store[deptKey];
+    if (!dept || !dept.workshops) return;
+    dept.workshops.forEach(function(w) {
+      var rate = Number(w.deviationRate) || 0;
+      var deviation = Number(w.deviation) || 0;
+      if (Math.abs(rate) >= 0.1 || Math.abs(deviation) >= 5) {
+        deviatingWorkshops.push({
+          dept: deptKey,
+          id: w.id,
+          category: w.category,
+          zone: w.zone,
+          planned: w.planned,
+          actual: w.actual,
+          deviation: w.deviation,
+          deviationRate: w.deviationRate,
+          reason: w.reason || ''
+        });
+      }
+    });
+  });
+  deviatingWorkshops.sort(function(a, b) {
+    return Math.abs(Number(b.deviationRate) || 0) - Math.abs(Number(a.deviationRate) || 0);
+  });
+  deviatingWorkshops = deviatingWorkshops.slice(0, 15);
+  var keyItems = [];
+  var ki = store.keyIntermediates && store.keyIntermediates.items;
+  if (ki) {
+    Object.keys(ki).forEach(function(code) {
+      var item = ki[code] || {};
+      keyItems.push({
+        code: code,
+        stock: item.stock,
+        avail: item.avail,
+        qi: item.qi,
+        unit: (store.keyIntermediates && store.keyIntermediates.unit) || '吨'
+      });
+    });
+  }
+  var lowAvail = [];
+  function scanInv(list) {
+    (list || []).forEach(function(p) {
+      var d = p.deep || {};
+      var z = d.zmmr || {};
+      var avail = z.available != null ? z.available : d.finishedAvail;
+      var match = z.matchVisible != null ? z.matchVisible : d.finishedStock;
+      if (avail != null && Number(avail) < 1 && Number(match) > 0) {
+        lowAvail.push({ code: p.code, name: p.name || '', available: avail, matchStock: match });
+      }
+    });
+  }
+  var inv = store.inv || {};
+  scanInv(inv.dyeProducts);
+  scanInv(inv.interProducts);
+  scanInv(inv.products);
+  lowAvail.sort(function(a, b) { return (Number(a.available) || 0) - (Number(b.available) || 0); });
+  var lowSeen = {};
+  lowAvail = lowAvail.filter(function(p) {
+    var key = normalizeAiMaterialCode(p.code);
+    if (!key || lowSeen[key]) return false;
+    lowSeen[key] = true;
+    return true;
+  }).slice(0, 10);
+  return {
+    ok: true,
+    generatedAt: stamp,
+    meta: {
+      builtAt: store._builtAt || store._publishedAt || parseDataJsBuiltAt() || '',
+      savedAt: store._savedAt || null,
+      dataMeta: getDataBuildMeta()
+    },
+    invSummary: inv.summary || {},
+    deviatingWorkshops: deviatingWorkshops,
+    keyIntermediates: keyItems,
+    lowAvailableProducts: lowAvail,
+    checklist: [
+      '制造一部/二部计划是否落后于当前月',
+      '关键中间体 AX0900/AX0903 七彩库存与车间线边仓是否异常',
+      '质检占用是否有新增高压项',
+      '数据源文件日期是否落后于今天（尤其 AABI/CHANLIANG）'
+    ],
+    namingRules: {
+      customer: '新利（禁止写成新力/新丽）',
+      products: '口称数字需对照正式品名，如 180→颜料黄180'
+    }
+  };
+}
+
+function handleAiHealth(res) {
+  httpJsonRequest(LMSTUDIO_BASE + '/models', { method: 'GET', timeout: 5000 }).then(function(upstream) {
+    var models = upstream.data && upstream.data.data ? upstream.data.data.map(function(m) { return m.id; }) : [];
+    sendJson(res, upstream.ok ? 200 : 503, {
+      ok: upstream.ok,
+      model: LMSTUDIO_MODEL,
+      base: LMSTUDIO_BASE,
+      models: models,
+      error: upstream.ok ? null : (upstream.text || 'LM Studio 未响应')
+    });
+  }).catch(function(e) {
+    sendJson(res, 503, { ok: false, error: 'LM Studio 未启动: ' + String(e.message || e), base: LMSTUDIO_BASE });
+  });
+}
+
+function handleAiChat(req, res) {
+  readJsonBody(req, function(err, body) {
+    if (err) {
+      sendJson(res, 400, { ok: false, error: '请求体不是合法 JSON' });
+      return;
+    }
+    var messages = body && body.messages;
+    if (!messages || !messages.length) {
+      sendJson(res, 400, { ok: false, error: 'messages required' });
+      return;
+    }
+    httpJsonRequest(LMSTUDIO_BASE + '/chat/completions', { method: 'POST', timeout: 180000 }, {
+      model: LMSTUDIO_MODEL,
+      messages: messages,
+      temperature: body.temperature != null ? body.temperature : 0.3,
+      max_tokens: body.max_tokens || 768
+    }).then(function(upstream) {
+      sendJson(res, upstream.ok ? 200 : 502, {
+        ok: upstream.ok,
+        upstream: upstream.data,
+        error: upstream.ok ? null : ((upstream.data && upstream.data.error) || upstream.text || 'upstream error')
+      });
+    }).catch(function(e) {
+      sendJson(res, 500, { ok: false, error: String(e.message || e) });
+    });
+  });
+}
+
+function handleAiInventory(res, query) {
+  try {
+    var storeData = loadDashboardStore();
+    if (!storeData) {
+      sendJson(res, 503, { ok: false, error: '看板数据未就绪，请先运行 build-data 或同步 shared-store' });
+      return;
+    }
+    var q = query && query.q ? String(query.q) : '';
+    var result = searchInventory(storeData, q);
+    sendJson(res, result.ok ? 200 : 404, result);
+  } catch (e) {
+    sendError(res, e);
+  }
+}
+
+function handleAiBrief(res) {
+  try {
+    var storeData = loadDashboardStore();
+    sendJson(res, 200, buildAiBriefContext(storeData));
+  } catch (e) {
+    sendError(res, e);
+  }
+}
+
 var server = http.createServer(function(req, res) {
   var method = req.method || 'GET';
   var url = decodeURIComponent(req.url === '/' ? '/production-assistant.html' : req.url).split('?')[0];
@@ -1780,7 +2454,7 @@ var server = http.createServer(function(req, res) {
 
   // API: shared store (localhost 与局域网地址共用同一份看板数据)
   if (url === '/api/shared-store' && method === 'GET') {
-    handleSharedStoreGet(res, apiQuery);
+    handleSharedStoreGet(req, res, apiQuery);
     return;
   }
   if (url === '/api/shared-store' && method === 'POST') {
@@ -1799,6 +2473,63 @@ var server = http.createServer(function(req, res) {
   // API: data build status (SAP 导出后浏览器刷新时判断是否需补跑 build-data.js)
   if (url === '/api/data-meta' && method === 'GET') {
     handleDataMeta(res);
+    return;
+  }
+
+  // API: local AI assistant (LM Studio proxy + 看板查数)
+  if (url === '/api/ai/health' && method === 'GET') {
+    handleAiHealth(res);
+    return;
+  }
+  if (url === '/api/ai/chat' && method === 'POST') {
+    handleAiChat(req, res);
+    return;
+  }
+  if (url.indexOf('/api/ai/inventory') === 0 && method === 'GET') {
+    handleAiInventory(res, apiQuery);
+    return;
+  }
+  if (url === '/api/ai/brief' && method === 'GET') {
+    handleAiBrief(res);
+    return;
+  }
+
+  // API: 按《事业部人力资源SOP手册》标准版式导出工作指导 xlsx
+  if (url === '/api/sop-export-hr' && method === 'POST') {
+    handleSopExportHr(req, res);
+    return;
+  }
+
+  // API: 部署 CloudBase /scm/（本机按钮；异步，前端轮询 status）
+  // POST 启动；GET 兼容误用/探测（?start=1 时同样启动）
+  if (url === '/api/deploy-cloud' && (method === 'POST' || method === 'GET')) {
+    try {
+      var wantStart = method === 'POST' || String(apiQuery.start || '') === '1';
+      if (!wantStart) {
+        sendJson(res, 200, { ok: true, status: getDeployCloudStatus() });
+        return;
+      }
+      if (deployCloudInProgress) {
+        sendJson(res, 409, { ok: false, busy: true, status: getDeployCloudStatus() });
+        return;
+      }
+      startDeployCloudBackground();
+      sendJson(res, 202, { ok: true, started: true, busy: true, status: getDeployCloudStatus() });
+    } catch (e) {
+      if (e && e.code === 'EBUSY') {
+        sendJson(res, 409, { ok: false, busy: true, status: getDeployCloudStatus() });
+        return;
+      }
+      sendError(res, e);
+    }
+    return;
+  }
+  if (url === '/api/deploy-cloud-status' && method === 'GET') {
+    try {
+      sendJson(res, 200, { ok: true, status: getDeployCloudStatus() });
+    } catch (e) {
+      sendError(res, e);
+    }
     return;
   }
 
@@ -1866,6 +2597,26 @@ var server = http.createServer(function(req, res) {
     handleShipQualityQuery(req, res);
     return;
   }
+  if (url === '/api/ship/spc/summary' && method === 'GET') {
+    handleShipSpcQuery(req, res, 'summary');
+    return;
+  }
+  if (url === '/api/ship/spc/series' && method === 'GET') {
+    handleShipSpcQuery(req, res, 'series');
+    return;
+  }
+  if (url === '/api/ship/spc/alerts' && method === 'GET') {
+    handleShipSpcQuery(req, res, 'alerts');
+    return;
+  }
+  if (url === '/api/ship/spc/rows' && method === 'GET') {
+    handleShipSpcQuery(req, res, 'rows');
+    return;
+  }
+  if (url === '/api/ship/spc/specs' && method === 'GET') {
+    handleShipSpcQuery(req, res, 'specs');
+    return;
+  }
   if (url === '/api/ship/customer-prefs' && method === 'GET') {
     handleShipCustomerPrefsQuery(req, res);
     return;
@@ -1902,6 +2653,10 @@ var server = http.createServer(function(req, res) {
     handleQiHold(req, res);
     return;
   }
+  if (url === '/api/blend-progress' && method === 'GET') {
+    handleBlendProgress(req, res);
+    return;
+  }
   if (url === '/api/packaging-unify' && method === 'GET') {
     handlePackagingUnify(req, res);
     return;
@@ -1930,8 +2685,7 @@ var server = http.createServer(function(req, res) {
       headers['Pragma'] = 'no-cache';
       headers['Expires'] = '0';
     }
-    res.writeHead(200, headers);
-    res.end(content);
+    sendBuffer(req, res, 200, headers, content);
   } catch (e) {
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Not Found: ' + url);
@@ -1944,4 +2698,7 @@ server.listen(5500, '0.0.0.0', function() {
     console.log('Server running at http://' + ip + ':5500');
   });
   console.log('订单匹配 API 已启用: /api/ship/*');
+  // 启动即检查 + 每分钟巡检：SAP/auto 已就绪但无人打开页面时也会补建 data.js（修 AABI 隔夜不更新）
+  setTimeout(function() { maybeAutoRebuildDataJs('server-startup'); }, 3000);
+  setInterval(function() { maybeAutoRebuildDataJs('server-interval'); }, AUTO_REBUILD_INTERVAL_MS);
 });

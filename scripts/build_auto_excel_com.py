@@ -57,6 +57,39 @@ def find_latest_optional(dir_path, prefix, exclude=None):
         return None
 
 
+def is_valid_zhongjt_deep_export(filepath):
+    """ZMMR001 深挖布局：第 10 列应为「库位」，且数据行足够多。"""
+    try:
+        rows = read_sap_xlsx(filepath)
+    except Exception:
+        return False
+    if len(rows) < 50:
+        return False
+    header = [str(x or "").strip() for x in (rows[0] or [])]
+    if len(header) < 32:
+        return False
+    return "库位" in header[9]
+
+
+def find_latest_valid_zhongjt(dir_path, prefix):
+    """取最新且布局正确的 ZHONGJT_Z400/Z500 导出（跳过错误布局的小文件）。"""
+    files = [
+        f
+        for f in os.listdir(dir_path)
+        if f.startswith(prefix)
+        and f.lower().endswith(".xlsx")
+        and not f.startswith("~$")
+        and not _is_prefix_variant(f, prefix)
+    ]
+    if not files:
+        raise FileNotFoundError(f"No file: {prefix}* in {dir_path}")
+    for name in sorted(files, reverse=True):
+        path = os.path.join(dir_path, name)
+        if is_valid_zhongjt_deep_export(path):
+            return path
+    raise FileNotFoundError(f"No valid deep-export: {prefix}* in {dir_path}")
+
+
 def find_workbook_sheet(wb, keyword):
     for s in wb.Worksheets:
         if keyword in str(s.Name):
@@ -83,11 +116,18 @@ def write_raw_sap_to_inv_sheet(wb, sheet_keyword, sheet_name, filepath):
 
 
 def extract_mmdd_from_name(name):
+    """从文件名取 MMDD；支持 20261018 / 261018 / 1018。"""
     base = os.path.basename(name)
-    m = re.search(r"(?:26)?(0[1-9]|1[0-2])([0-3][0-9])", base)
-    if not m:
-        return None
-    return m.group(1) + m.group(2)
+    m = re.search(r"(20\d{2})[.\-_]?(0[1-9]|1[0-2])[.\-_]?([0-3]\d)", base)
+    if m:
+        return m.group(2) + m.group(3)
+    m = re.search(r"(?:^|[^\d])(\d{2})(0[1-9]|1[0-2])([0-3]\d)(?:[^\d]|$)", base)
+    if m:
+        return m.group(2) + m.group(3)
+    m = re.search(r"(?:^|[^\d])(0[1-9]|1[0-2])([0-3]\d)(?:[^\d]|$)", base)
+    if m:
+        return m.group(1) + m.group(2)
+    return None
 
 
 def find_latest_dated_manual_template(dir_path, prefix):
@@ -170,11 +210,111 @@ def resolve_standard_template(dir_path, preferred_name, prefix):
     return find_latest_dated_manual_template(dir_path, prefix)
 
 
-def resolve_board_template(dept_dir, prefix, preferred_standard, exclude=None):
-    """换月时优先用最新手工补充看板作底稿，避免一直套上月标准模板。"""
+def resolve_daily_sheet_name(sheetnames, kind):
+    """日更页签：优先当年精确名，否则任意年精确名，再模糊匹配。"""
+    names = [str(n or "") for n in (sheetnames or [])]
+    year = datetime.now().year
+    exact = {
+        "产量": f"{year}年产量（日更）",
+        "发货": f"{year}年发货情况（日更）",
+        "拼混": f"{year}年拼混单（日更）",
+    }.get(kind)
+    if exact and exact in names:
+        return exact
+    re_any = {
+        "产量": re.compile(r"^\d{4}年产量（日更）$"),
+        "发货": re.compile(r"^\d{4}年发货情况（日更）$"),
+        "拼混": re.compile(r"^\d{4}年拼混单（日更）$"),
+    }.get(kind)
+    if re_any:
+        for n in names:
+            if re_any.match(n):
+                return n
+    fuzzy = {
+        "产量": lambda n: "产量" in n and "日更" in n,
+        "发货": lambda n: "发货" in n and "日更" in n,
+        "拼混": lambda n: "拼混" in n and "日更" in n,
+    }.get(kind)
+    if not fuzzy:
+        return None
+    for n in names:
+        if fuzzy(n):
+            return n
+    return None
+
+
+def _com_sheet_names(wb):
+    return [wb.Sheets(i).Name for i in range(1, wb.Sheets.Count + 1)]
+
+
+def _quote_sheet(name):
+    return "'" + str(name).replace("'", "''") + "'"
+
+
+def _sumifs_yield_formula(sheet_name, r, month_num):
+    q = _quote_sheet(sheet_name)
+    return (
+        f"=SUMIFS({q}!F:F,{q}!C:C,$A{r},"
+        f"{q}!D:D,$B{r},{q}!O:O,{month_num})/1000"
+    )
+
+
+def _yield_sheet_name(names):
+    return resolve_daily_sheet_name(names, "产量") or f"{datetime.now().year}年产量（日更）"
+
+
+def _workbook_has_sheets(xlsx_path, required_sheets=None, required_daily_kinds=None):
+    """快速检查底稿是否含 auto 写入所需页签（手工表常改名导致 COM 中断）。"""
+    if not xlsx_path or not os.path.exists(xlsx_path):
+        return False
+    need = [s for s in (required_sheets or []) if s]
+    kinds = [k for k in (required_daily_kinds or []) if k]
+    if not need and not kinds:
+        return True
+    try:
+        wb = load_workbook(xlsx_path, read_only=True)
+        names = list(wb.sheetnames or [])
+        name_set = set(names)
+        wb.close()
+    except Exception:
+        return False
+    if not all(s in name_set for s in need):
+        return False
+    return all(resolve_daily_sheet_name(names, k) for k in kinds)
+
+
+def resolve_board_template(
+    dept_dir,
+    prefix,
+    preferred_standard,
+    exclude=None,
+    required_sheets=None,
+    required_daily_kinds=None,
+):
+    """换月时优先用最新手工补充看板作底稿；缺日更等必需页签则回退标准模板。
+    手工表仍通过 align_auto_plan_and_progress(manual_path=...) 叠计划/进度/异常。"""
     manual = find_latest_manual_board(dept_dir, prefix, exclude=exclude)
-    if manual:
+    if manual and _workbook_has_sheets(
+        manual, required_sheets=required_sheets, required_daily_kinds=required_daily_kinds
+    ):
         return manual
+    if manual and (required_sheets or required_daily_kinds):
+        missing = []
+        try:
+            wb = load_workbook(manual, read_only=True)
+            names = list(wb.sheetnames or [])
+            name_set = set(names)
+            wb.close()
+            missing = [s for s in (required_sheets or []) if s not in name_set]
+            for k in required_daily_kinds or []:
+                if not resolve_daily_sheet_name(names, k):
+                    missing.append(f"日更:{k}")
+        except Exception as e:
+            missing = [f"(无法读取: {e})"]
+        print(
+            f"  [WARN] 手工底稿缺必需页签，回退标准模板: {os.path.basename(manual)}"
+            f"（缺 {missing}；计划/进度仍从该手工表叠加）"
+        )
     return resolve_standard_template(dept_dir, preferred_standard, prefix)
 
 
@@ -691,6 +831,7 @@ def ensure_progress_rows_from_row_list(wb, export_mmdd, plan_rows, label="月度
     month_label = f"{month_num}月"
     added_total = 0
     area_sheet = _find_area_lookup_sheet(wb)
+    _yield_nm = _yield_sheet_name(_com_sheet_names(wb))
 
     for wsx in wb.Worksheets:
         nm = str(wsx.Name)
@@ -744,10 +885,7 @@ def ensure_progress_rows_from_row_list(wb, export_mmdd, plan_rows, label="月度
                 f"=IFERROR(SUMIFS(月度生产计划!H:H,月度生产计划!A:A,B{r},月度生产计划!B:B,A{r}),0)"
             )
             if sap_col is not None:
-                wsx.Cells(r, sap_col).Formula = (
-                    f"=SUMIFS('2026年产量（日更）'!F:F,'2026年产量（日更）'!C:C,$A{r},"
-                    f"'2026年产量（日更）'!D:D,$B{r},'2026年产量（日更）'!O:O,{month_num})/1000"
-                )
+                wsx.Cells(r, sap_col).Formula = _sumifs_yield_formula(_yield_nm, r, month_num)
             wsx.Cells(r, act_col).Formula = (
                 f"=SUMIFS(OA入库!Q:Q,OA入库!J:J,{nm}!A{r},OA入库!K:K,{nm}!B{r},"
                 f'OA入库!U:U,"{month_label}")/1000'
@@ -868,6 +1006,7 @@ def ensure_progress_rows_from_monthly_plan(wb, export_mmdd):
 def ensure_sap_inbound_column(wb, export_mmdd):
     xlUp = -4162
     changed_any = False
+    _yield_nm = _yield_sheet_name(_com_sheet_names(wb))
     for wsx in wb.Worksheets:
         nm = str(wsx.Name)
         if "生产进度" not in nm:
@@ -904,11 +1043,7 @@ def ensure_sap_inbound_column(wb, export_mmdd):
         # 更新或添加公式
         formulas = []
         for r in range(3, last_row + 1):
-            formulas.append(
-                [
-                    f"=SUMIFS('2026年产量（日更）'!F:F,'2026年产量（日更）'!C:C,$A{r},'2026年产量（日更）'!D:D,$B{r},'2026年产量（日更）'!O:O,{month_num})/1000"
-                ]
-            )
+            formulas.append([_sumifs_yield_formula(_yield_nm, r, month_num)])
         rng = wsx.Range(wsx.Cells(3, sap_col), wsx.Cells(last_row, sap_col))
         rng.Formula = tuple(tuple(x) for x in formulas)
         changed_any = True
@@ -1111,14 +1246,22 @@ def build():
 
     try:
         tmpl1 = resolve_board_template(
-            DEPT1_DIR, "生产中心运营看板", STANDARD_TEMPLATE_DEPT1, exclude="制造二部"
+            DEPT1_DIR, "生产中心运营看板", STANDARD_TEMPLATE_DEPT1, exclude="制造二部",
+            required_sheets=["ZPPR013成品、半成品"],
+            required_daily_kinds=["产量", "拼混", "发货"],
         )
         out1 = os.path.join(dept1_auto_dir, f"生产中心运营看板{export_yymmdd}_auto.xlsx")
         out1_latest = os.path.join(DEPT1_DIR, "生产中心运营看板_auto.xlsx")
         print(f"  模板: {os.path.basename(tmpl1)}")
 
         allowed_mats_dept1 = set()
-        allowed_stages_dept1_raw = collect_sheet_values(tmpl1, "2026年产量（日更）", 2)
+        _tw1 = load_workbook(tmpl1, read_only=True)
+        _tmpl1_names = list(_tw1.sheetnames or [])
+        _tw1.close()
+        _yield1 = resolve_daily_sheet_name(_tmpl1_names, "产量")
+        _pin1 = resolve_daily_sheet_name(_tmpl1_names, "拼混")
+        _ship1 = resolve_daily_sheet_name(_tmpl1_names, "发货")
+        allowed_stages_dept1_raw = collect_sheet_values(tmpl1, _yield1, 2) if _yield1 else set()
         allowed_stages_dept1 = {_normalize_stage_value(x) for x in allowed_stages_dept1_raw if _normalize_stage_value(x)}
         if allowed_stages_dept1:
             print(f"  工段白名单(一部): {len(allowed_stages_dept1)} 个")
@@ -1178,15 +1321,17 @@ def build():
         wb1 = excel.Workbooks.Open(tmpl1, UpdateLinks=0, ReadOnly=False)
         excel.Calculation = xlCalculationManual
 
-        ws = wb1.Worksheets("2026年产量（日更）")
+        if not _yield1 or not _pin1 or not _ship1:
+            raise RuntimeError(f"一部模板缺日更页签: 产量={_yield1} 拼混={_pin1} 发货={_ship1}")
+        ws = wb1.Worksheets(_yield1)
         last = clear_and_write(ws, 2, 1, chan_rows, 11)
         autofill_formulas(ws, 2, 12, 19, last)
 
-        ws = wb1.Worksheets("2026年拼混单（日更）")
+        ws = wb1.Worksheets(_pin1)
         last = clear_and_write(ws, 2, 1, pin_rows, 26)
         autofill_formulas(ws, 2, 27, 28, last)
 
-        ws = wb1.Worksheets("2026年发货情况（日更）")
+        ws = wb1.Worksheets(_ship1)
         last = clear_and_write(ws, 2, 1, xiao_rows, 9)
         autofill_formulas(ws, 2, 10, 14, last)
 
@@ -1216,14 +1361,19 @@ def build():
         print()
         print("[3/4] 生成制造二部 auto 看板...")
         tmpl2 = resolve_board_template(
-            DEPT2_DIR, "生产中心运营看板-制造二部", STANDARD_TEMPLATE_DEPT2
+            DEPT2_DIR, "生产中心运营看板-制造二部", STANDARD_TEMPLATE_DEPT2,
+            required_daily_kinds=["产量"],
         )
         out2 = os.path.join(dept2_auto_dir, f"生产中心运营看板-制造二部{export_yymmdd}_auto.xlsx")
         out2_latest = os.path.join(DEPT2_DIR, "生产中心运营看板-制造二部_auto.xlsx")
         print(f"  模板: {os.path.basename(tmpl2)}")
 
         allowed_mats_dept2 = set()
-        allowed_stages_dept2_raw = collect_sheet_values(tmpl2, "2026年产量（日更）", 2)
+        _tw2 = load_workbook(tmpl2, read_only=True)
+        _tmpl2_names = list(_tw2.sheetnames or [])
+        _tw2.close()
+        _yield2 = resolve_daily_sheet_name(_tmpl2_names, "产量")
+        allowed_stages_dept2_raw = collect_sheet_values(tmpl2, _yield2, 2) if _yield2 else set()
         allowed_stages_dept2 = {_normalize_stage_value(x) for x in allowed_stages_dept2_raw if _normalize_stage_value(x)}
         if allowed_stages_dept2:
             print(f"  工段白名单(二部): {len(allowed_stages_dept2)} 个")
@@ -1259,7 +1409,9 @@ def build():
         wb2 = excel.Workbooks.Open(tmpl2, UpdateLinks=0, ReadOnly=False)
         excel.Calculation = xlCalculationManual
 
-        ws = wb2.Worksheets("2026年产量（日更）")
+        if not _yield2:
+            raise RuntimeError("二部模板缺少产量日更页签")
+        ws = wb2.Worksheets(_yield2)
         last = clear_and_write(ws, 2, 1, chan_rows_dept2, 11)
         autofill_formulas(ws, 2, 12, 19, last)
 
@@ -1351,31 +1503,38 @@ def build_inventory_z400_only():
     print("═══════════════════════════════════════════")
     print()
 
-    z400_file = find_latest(EXPORT_DIR, "ZHONGJT_Z400_")
-    print(f"[1/3] 读取 Z400 导出: {os.path.basename(z400_file)}")
-    sap_z400 = read_sap_xlsx(z400_file)
-    z400_rows = [map_zhongjt_row(r) for r in sap_z400[1:] if r]
-    print(f"  → {len(z400_rows)} 行（库位应含 8301/4101/4301）")
+    z400_rows = []
+    z400_file = None
+    try:
+        z400_file = find_latest_valid_zhongjt(EXPORT_DIR, "ZHONGJT_Z400_")
+        print(f"[1/3] 读取 Z400 导出: {os.path.basename(z400_file)}")
+        sap_z400 = read_sap_xlsx(z400_file)
+        z400_rows = [map_zhongjt_row(r) for r in sap_z400[1:] if r]
+        print(f"  → {len(z400_rows)} 行（库位应含 8301/4101/4301）")
+    except FileNotFoundError:
+        print("[1/3] [WARN] 未找到有效 ZHONGJT_Z400_*（需重导 Z400；布局第 10 列应为「库位」）")
 
     z500_rows = []
     z500_file = None
     try:
-        z500_file = find_latest(EXPORT_DIR, "ZHONGJT_Z500_")
+        z500_file = find_latest_valid_zhongjt(EXPORT_DIR, "ZHONGJT_Z500_")
         print(f"[2/3] 读取 Z500 导出: {os.path.basename(z500_file)}")
         sap_z500 = read_sap_xlsx(z500_file)
         z500_rows = [map_zhongjt_row(r) for r in sap_z500[1:] if r]
         print(f"  → {len(z500_rows)} 行（库位应含 8301/4101/4301）")
     except FileNotFoundError:
-        print("[2/3] [WARN] 未找到 ZHONGJT_Z500_*，页签仅写入 Z400")
+        print("[2/3] [WARN] 未找到有效 ZHONGJT_Z500_*，页签仅写入 Z400")
 
     merged_rows = z400_rows + z500_rows
     print(f"  合并后共 {len(merged_rows)} 行（Z400 {len(z400_rows)} + Z500 {len(z500_rows)}）")
 
-    export_mmdd = (
-        extract_mmdd_from_export(z400_file)
-        or (extract_mmdd_from_export(z500_file) if z500_file else None)
-        or datetime.now().strftime("%m%d")
-    )
+    export_mmdds = []
+    if z400_file:
+        export_mmdds.append(extract_mmdd_from_export(z400_file))
+    if z500_file:
+        export_mmdds.append(extract_mmdd_from_export(z500_file))
+    export_mmdds = [m for m in export_mmdds if m]
+    export_mmdd = max(export_mmdds) if export_mmdds else datetime.now().strftime("%m%d")
     dept1_auto_dir = os.path.join(DEPT1_DIR, "auto")
     os.makedirs(dept1_auto_dir, exist_ok=True)
 
@@ -1601,6 +1760,7 @@ def sync_progress_rows_openpyxl(file_path, export_mmdd=None):
     def col_letter(idx):
         return chr(ord("A") + int(idx) - 1)
 
+    _yield_nm = _yield_sheet_name(list(wb.sheetnames or []))
     for p in missing:
         last_row += 1
         r = last_row
@@ -1616,10 +1776,7 @@ def sync_progress_rows_openpyxl(file_path, export_mmdd=None):
             f"=IFERROR(SUMIFS(月度生产计划!H:H,月度生产计划!A:A,B{r},月度生产计划!B:B,A{r}),0)"
         )
         if col_sap:
-            prog_ws.cell(r, col_sap).value = (
-                f"=SUMIFS('2026年产量（日更）'!F:F,'2026年产量（日更）'!C:C,$A{r},"
-                f"'2026年产量（日更）'!D:D,$B{r},'2026年产量（日更）'!O:O,{month_num})/1000"
-            )
+            prog_ws.cell(r, col_sap).value = _sumifs_yield_formula(_yield_nm, r, month_num)
         prog_ws.cell(r, col_actual).value = (
             f"=SUMIFS(OA入库!Q:Q,OA入库!J:J,{prog_name}!A{r},OA入库!K:K,{prog_name}!B{r},"
             f"OA入库!U:U,\"{month_label}\")/1000"

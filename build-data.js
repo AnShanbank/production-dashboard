@@ -96,17 +96,87 @@ function parseMonthFromFileName(filePath){
   const base = path.basename(filePath || '');
   const fromText = parseMonthFromText(base);
   if (fromText) return fromText;
-  // 文件名常见：…260804_auto / …0804 → 取 MMDD 中的月份
-  const rank = extractDateRankFromName(base);
-  if (rank >= 101 && rank <= 1231) return Math.floor(rank / 100);
-  return null;
+  // 文件名常见：…260804_auto / …0804 → 取月份
+  const parts = extractDatePartsFromName(base);
+  return parts ? parts.month : null;
 }
 function isAutoLikeFileName(name) {
   return /(?:^|[_\-\s])auto(?:[_\-\s.]|$)/i.test(String(name || ''));
 }
+/** 从文件名解析年月日。支持 20261018 / 2026-10-18 / 261018 / 1018（无年则用系统年） */
+function extractDatePartsFromName(fileName) {
+  const s = String(fileName || '');
+  let m = s.match(/(20\d{2})[.\-_]?((0[1-9]|1[0-2]))[.\-_]?([0-3]\d)/);
+  if (m) {
+    return { year: Number(m[1]), month: Number(m[2]), day: Number(m[4]) };
+  }
+  m = s.match(/(?:^|[^\d])(\d{2})(0[1-9]|1[0-2])([0-3]\d)(?:[^\d]|$)/);
+  if (m) {
+    const yy = Number(m[1]);
+    const year = yy >= 70 ? 1900 + yy : 2000 + yy;
+    return { year, month: Number(m[2]), day: Number(m[3]) };
+  }
+  m = s.match(/(?:^|[^\d])(0[1-9]|1[0-2])([0-3]\d)(?:[^\d]|$)/);
+  if (m) {
+    return {
+      year: new Date().getFullYear(),
+      month: Number(m[1]),
+      day: Number(m[2])
+    };
+  }
+  return null;
+}
+/** 绝对排序键 YYYYMMDD；无法解析则 0 */
 function extractDateRankFromName(fileName) {
-  const m = String(fileName || '').match(/(?:20)?(?:26)?(0[1-9]|1[0-2])([0-3][0-9])/);
-  return m ? Number(m[1] + m[2]) : 0;
+  const p = extractDatePartsFromName(fileName);
+  if (!p) return 0;
+  return p.year * 10000 + p.month * 100 + p.day;
+}
+function ymdFromDateRank(rank) {
+  const r = Number(rank) || 0;
+  if (r >= 10000101 && r <= 99991231) {
+    return {
+      year: Math.floor(r / 10000),
+      month: Math.floor((r % 10000) / 100),
+      day: r % 100
+    };
+  }
+  if (r >= 101 && r <= 1231) {
+    return {
+      year: new Date().getFullYear(),
+      month: Math.floor(r / 100),
+      day: r % 100
+    };
+  }
+  return null;
+}
+/** 日更页签：优先当年精确名，否则模糊匹配「产量/发货/拼混 + 日更」 */
+function resolveDailySheetName(sheetNames, kind) {
+  const names = sheetNames || [];
+  const year = new Date().getFullYear();
+  const exact = {
+    '产量': year + '年产量（日更）',
+    '发货': year + '年发货情况（日更）',
+    '拼混': year + '年拼混单（日更）'
+  }[kind];
+  if (exact && names.indexOf(exact) >= 0) return exact;
+  const reExactAnyYear = {
+    '产量': /^\d{4}年产量（日更）$/,
+    '发货': /^\d{4}年发货情况（日更）$/,
+    '拼混': /^\d{4}年拼混单（日更）$/
+  }[kind];
+  if (reExactAnyYear) {
+    const hit = names.find(n => reExactAnyYear.test(String(n || '')));
+    if (hit) return hit;
+  }
+  const fuzzy = {
+    '产量': n => /产量/.test(n) && /日更/.test(n),
+    '发货': n => /发货/.test(n) && /日更/.test(n),
+    '拼混': n => /拼混/.test(n) && /日更/.test(n)
+  }[kind];
+  if (!fuzzy) return null;
+  const found = names.find(n => fuzzy(String(n || '')));
+  return found || null;
 }
 function excelSerialToDate(val){
   if (typeof val !== 'number' || val < 30000 || val > 60000) return null;
@@ -405,6 +475,499 @@ function upsertMonthlyPlans(existingPlans, incomingPlans, month) {
 function normalizeWorkshopId(val) {
   return String(val == null ? '' : val).trim().replace(/工段/g, '').trim();
 }
+
+/** 制造一部 A/B/C 区：运行计划工段（含合并写法）→ 区域 */
+const DEPT1_RUN_PLAN_AREA_BY_WS = {
+  '101': '制造C区',
+  '601': '制造C区',
+  '602': '制造C区',
+  '601602': '制造C区',
+  '301': '制造B区',
+  '302': '制造B区',
+  '301302': '制造B区',
+  '306': '制造B区',
+  '501': '制造B区',
+  '502': '制造B区',
+  '403': '制造A区',
+  '701': '制造A区',
+  '901': '制造A区'
+};
+
+function resolveDept1RunPlanArea(workshop) {
+  const key = normalizeWorkshopId(workshop).replace(/[\/\s_-]/g, '');
+  if (DEPT1_RUN_PLAN_AREA_BY_WS[key]) return DEPT1_RUN_PLAN_AREA_BY_WS[key];
+  const digits = String(key || '').match(/^\d{3}/);
+  if (digits && DEPT1_RUN_PLAN_AREA_BY_WS[digits[0]]) return DEPT1_RUN_PLAN_AREA_BY_WS[digits[0]];
+  return '';
+}
+
+function inferRunPlanWorkshop(fileName, titleText) {
+  const t = String(titleText || '') + ' ' + String(fileName || '');
+  if (/一车间/.test(t)) return '101';
+  if (/301\s*302|301302/.test(t)) return '301302';
+  if (/601\s*[、,\/]?\s*602|601602|601、602/.test(t)) return '601602';
+  const m = t.match(/(\d{3})\s*工段/) || t.match(/(\d{3})工段/);
+  if (m) return m[1];
+  const m2 = path.basename(fileName || '').match(/(\d{3,6})/);
+  return m2 ? m2[1] : '';
+}
+
+function pickRunPlanSheetName(wb, month) {
+  const names = (wb && wb.SheetNames) || [];
+  if (!names.length) return null;
+  const m = Number(month) || 0;
+  if (m > 0) {
+    const hit = names.find((n) => {
+      const fromName = parseMonthFromText(n);
+      return fromName === m;
+    });
+    if (hit) return hit;
+  }
+  return names.find((n) => /产量计划/.test(String(n || ''))) || names[0];
+}
+
+function findHeaderRowIndex(rows) {
+  for (let i = 0; i < Math.min((rows || []).length, 8); i++) {
+    const r = rows[i] || [];
+    const joined = r.map((c) => String(c == null ? '' : c)).join('|');
+    if (/产品编码/.test(joined) || (/产品名称/.test(joined) && /吨|计划/.test(joined))) return i;
+  }
+  return -1;
+}
+
+function findDayStartCol(headerRow) {
+  const hdr = headerRow || [];
+  for (let j = 0; j < hdr.length; j++) {
+    if (hdr[j] === 1 || hdr[j] === '1') return j;
+  }
+  return -1;
+}
+
+/** 日列统一存 kg（与看板「月度生产计划」日列一致） */
+function normalizeRunPlanDailyToKg(dailyVals, planTon) {
+  const daily = (dailyVals || []).slice(0, 31).map((v) => Number(v) || 0);
+  while (daily.length < 31) daily.push(0);
+  const maxAbs = daily.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
+  const sum = daily.reduce((s, v) => s + v, 0);
+  const plan = Number(planTon) || 0;
+  // 日列已是 kg（常见 几百～几千）；或合计远大于计划吨
+  if (maxAbs > 50 || (plan > 0 && sum > plan * 5)) return daily.map((v) => Math.round(v * 100) / 100);
+  // 日列是吨（701/403「重量」行）
+  if (maxAbs > 0) return daily.map((v) => Math.round(v * 1000 * 100) / 100);
+  return daily;
+}
+
+function inferCategoryFromRunPlanName(name, code, metaByCode) {
+  const meta = metaByCode && metaByCode[normalizePlanCode(code)];
+  if (meta && meta.category) return meta.category;
+  const raw = String(name == null ? '' : name).trim();
+  if (!raw || /^[A-Z]{2,}/i.test(raw)) return '';
+  // 口称数字/简称：67、180FB、166 0、8G
+  const m = raw.match(/(\d{2,3}[A-Z0-9]*)/i);
+  if (m) return m[1].toUpperCase();
+  return raw.slice(0, 12);
+}
+
+function parseRunPlanSheetRows(rows, month, workshop, fileName, metaByCode) {
+  const planMonth = Number(month) || 0;
+  const plans = [];
+  const headerIdx = findHeaderRowIndex(rows);
+  if (headerIdx < 0) return plans;
+  const hdr = rows[headerIdx] || [];
+  const dayStart = findDayStartCol(hdr);
+  const hdr0 = String(hdr[0] == null ? '' : hdr[0]);
+
+  // 一车间版：产品名称 | 单批得量 | 吨数 | 批次 | 1..31(kg)
+  if (/产品名称/.test(hdr0) && String(hdr[2] == null ? '' : hdr[2]).indexOf('吨') >= 0) {
+    for (let i = headerIdx + 1; i < rows.length; i++) {
+      const r = rows[i];
+      if (!r) continue;
+      const code = normalizePlanCode(r[0]);
+      if (!code || code === '合计' || code === '完成') break;
+      if (!/^[A-Z]{2,}/.test(code)) continue;
+      const planTon = Number(r[2]) || 0;
+      const rawDaily = [];
+      for (let d = 4; d <= 34; d++) rawDaily.push(Number(r[d]) || 0);
+      const daily = normalizeRunPlanDailyToKg(rawDaily, planTon);
+      const dailyTon = daily.reduce((s, v) => s + v, 0) / 1000;
+      if (planTon <= 0 && dailyTon < 0.01) continue;
+      const monthPlan = planTon > 0 ? planTon : Math.round(dailyTon * 100) / 100;
+      const meta = (metaByCode && metaByCode[code]) || {};
+      plans.push({
+        month: planMonth,
+        code,
+        workshop: workshop || meta.workshop || '',
+        area: resolveDept1RunPlanArea(workshop) || meta.area || '',
+        category: meta.category || '',
+        monthPlan,
+        rawDecomposed: Math.round(dailyTon * 100) / 100,
+        cutoffPlanSheet: 0,
+        cutoffPlan: 0,
+        cutoffDay: 0,
+        decomposed: Math.round((dailyTon || monthPlan) * 100) / 100,
+        completed: 0,
+        sourceProgressMatched: false,
+        daily,
+        sourceRunPlanFile: path.basename(fileName || '')
+      });
+    }
+    return plans;
+  }
+
+  for (let i = headerIdx + 1; i < rows.length; i++) {
+    const r = rows[i];
+    if (!r) continue;
+    const c0 = normalizePlanCode(r[0]);
+    const c1 = normalizePlanCode(r[1]);
+    if (/产品编码|合计|备注|异常|日入库|完成|差值|平均|人均/.test(c0)) continue;
+
+    let code = '';
+    let name = '';
+    let planTon = 0;
+    // [排序, 编码, 名称, 计划产量, 单批得量, ...]
+    if ((r[0] == null || typeof r[0] === 'number' || /^\d+$/.test(String(r[0] || ''))) && /^[A-Z]{2,}/.test(c1)) {
+      code = c1;
+      name = String(r[2] == null ? '' : r[2]).trim();
+      planTon = Number(r[3]) || 0;
+    } else if (/^[A-Z]{2,}/.test(c0)) {
+      code = c0;
+      name = String(r[1] == null ? '' : r[1]).trim();
+      planTon = Number(r[2]) || 0;
+    } else {
+      continue;
+    }
+
+    let weightRow = null;
+    for (let k = i; k <= i + 3 && k < rows.length; k++) {
+      const rr = rows[k];
+      if (!rr) continue;
+      const labs = rr.map((x) => String(x == null ? '' : x).replace(/\s/g, ''));
+      if (labs.some((x) => /^重量/.test(x) || x === '重量总量' || x === '重量')) {
+        weightRow = rr;
+        break;
+      }
+    }
+    if (!weightRow) continue;
+
+    const labs = weightRow.map((x) => String(x == null ? '' : x).replace(/\s/g, ''));
+    const labelIdx = labs.findIndex((x) => /重量/.test(x));
+    const totalCol = dayStart > 0 ? dayStart - 1 : (labelIdx >= 0 ? labelIdx + 1 : 5);
+    const start = dayStart > 0 ? dayStart : (labelIdx >= 0 ? labelIdx + 2 : totalCol + 1);
+    const rawDaily = [];
+    for (let d = 0; d < 31; d++) rawDaily.push(Number(weightRow[start + d]) || 0);
+    const weightTotal = Number(weightRow[totalCol]) || 0;
+    // 计划吨优先取「计划产量」列；否则用重量合计（可能是吨或 kg）
+    let monthPlan = planTon;
+    if (!(monthPlan > 0) && weightTotal > 0) {
+      monthPlan = weightTotal > 500 ? weightTotal / 1000 : weightTotal;
+    }
+    const daily = normalizeRunPlanDailyToKg(rawDaily, monthPlan);
+    const dailyTon = daily.reduce((s, v) => s + v, 0) / 1000;
+    if (!(monthPlan > 0) && dailyTon < 0.01) continue;
+    if (!(monthPlan > 0)) monthPlan = Math.round(dailyTon * 100) / 100;
+
+    const meta = (metaByCode && metaByCode[code]) || {};
+    plans.push({
+      month: planMonth,
+      code,
+      workshop: workshop || meta.workshop || '',
+      area: resolveDept1RunPlanArea(workshop) || meta.area || '',
+      category: inferCategoryFromRunPlanName(name, code, metaByCode) || meta.category || '',
+      monthPlan: Math.round(monthPlan * 100) / 100,
+      rawDecomposed: Math.round(dailyTon * 100) / 100,
+      cutoffPlanSheet: 0,
+      cutoffPlan: 0,
+      cutoffDay: 0,
+      decomposed: Math.round((dailyTon || monthPlan) * 100) / 100,
+      completed: 0,
+      sourceProgressMatched: false,
+      daily,
+      sourceRunPlanFile: path.basename(fileName || '')
+    });
+  }
+  return plans;
+}
+
+function buildPlanMetaByCode(existingPlans) {
+  const map = {};
+  (existingPlans || []).forEach((p) => {
+    const code = normalizePlanCode(p && p.code);
+    if (!code) return;
+    if (!map[code]) {
+      map[code] = {
+        workshop: String((p && p.workshop) || '').trim(),
+        area: String((p && p.area) || '').trim(),
+        category: String((p && p.category) || '').trim()
+      };
+      return;
+    }
+    if (!map[code].area && p.area) map[code].area = String(p.area).trim();
+    if (!map[code].category && p.category) map[code].category = String(p.category).trim();
+  });
+  return map;
+}
+
+function listProductionRunPlanMonthDirs() {
+  const root = path.join(SRC, '生产运行计划');
+  if (!fs.existsSync(root)) return [];
+  return fs.readdirSync(root, { withFileTypes: true })
+    .filter((ent) => ent.isDirectory())
+    .map((ent) => {
+      const month = parseMonthFromText(ent.name);
+      return month ? { month, dir: path.join(root, ent.name), name: ent.name } : null;
+    })
+    .filter(Boolean)
+    .sort((a, b) => a.month - b.month);
+}
+
+/** 运营看板（二部常用）与工段「计划分解」区分：有仪表盘/月度生产计划等 sheet */
+function isOpsBoardWorkbook(wb) {
+  const names = (wb && wb.SheetNames) || [];
+  if (!names.length) return false;
+  if (names.indexOf('月度生产计划') >= 0) return true;
+  if (names.indexOf('生产进度表') >= 0 && names.indexOf('仪表盘') >= 0) return true;
+  if (names.indexOf('仪表盘') >= 0 && names.indexOf('OA入库') >= 0) return true;
+  return false;
+}
+
+function forceMonthlyPlanMonth(plans, month) {
+  const m = Number(month) || 0;
+  if (!m) return (plans || []).map((p) => Object.assign({}, p));
+  return (plans || []).map((p) => Object.assign({}, p, { month: m }));
+}
+
+/**
+ * 部分工段计划：只替换「本批文件覆盖到的工段」，同月其它工段计划保留，便于陆续补文件。
+ * 无工段信息的行按整月替换侧处理（少见）。
+ */
+function mergeMonthlyPlansByWorkshops(existingPlans, incomingPlans) {
+  const incoming = (incomingPlans || []).map((p) => Object.assign({}, p));
+  if (!incoming.length) return (existingPlans || []).slice();
+  const months = new Set(incoming.map((p) => Number(p && p.month) || 0).filter(Boolean));
+  const workshopsByMonth = {};
+  let hasBlankWorkshop = false;
+  incoming.forEach((p) => {
+    const m = Number(p && p.month) || 0;
+    if (!m) return;
+    const w = normalizePlanWorkshopKey(p && p.workshop);
+    if (!w) {
+      hasBlankWorkshop = true;
+      return;
+    }
+    if (!workshopsByMonth[m]) workshopsByMonth[m] = new Set();
+    workshopsByMonth[m].add(w);
+  });
+  const keep = (existingPlans || []).filter((p) => {
+    const m = Number(p && p.month) || 0;
+    if (!months.has(m)) return true;
+    if (hasBlankWorkshop && months.has(m)) return false;
+    const w = normalizePlanWorkshopKey(p && p.workshop);
+    const covered = workshopsByMonth[m];
+    if (covered && covered.has(w)) return false;
+    return true;
+  });
+  const byKey = new Map();
+  keep.forEach((p) => byKey.set(getMonthlyPlanRowKey(p), p));
+  incoming.forEach((p) => byKey.set(getMonthlyPlanRowKey(p), p));
+  return Array.from(byKey.values());
+}
+
+function parseProductionRunPlanMonthDir(monthDir, month, metaByCode) {
+  const files = fs.readdirSync(monthDir)
+    .filter((f) => /\.xlsx?$/i.test(f) && !f.startsWith('~$'))
+    .map((f) => path.join(monthDir, f));
+  const all = [];
+  const usedFiles = [];
+  const skippedBoards = [];
+  for (const fp of files) {
+    try {
+      const wb = XLSX.readFile(fp);
+      // 二部运营看板放在同目录：不走工段计划分解解析
+      if (isOpsBoardWorkbook(wb)) {
+        skippedBoards.push(path.basename(fp));
+        continue;
+      }
+      const sheetName = pickRunPlanSheetName(wb, month);
+      if (!sheetName || !wb.Sheets[sheetName]) continue;
+      const rows = XLSX.utils.sheet_to_json(wb.Sheets[sheetName], { header: 1, defval: null, raw: true });
+      const title = String((rows[0] && (rows[0][0] || rows[0][1])) || '');
+      const workshop = inferRunPlanWorkshop(fp, title);
+      const plans = parseRunPlanSheetRows(rows, month, workshop, fp, metaByCode);
+      if (!plans.length) {
+        console.warn('  [WARN] 生产运行计划无有效行:', path.basename(fp), 'sheet=' + sheetName);
+        continue;
+      }
+      all.push(...plans);
+      usedFiles.push(path.basename(fp));
+    } catch (err) {
+      console.warn('  [WARN] 解析生产运行计划失败', path.basename(fp) + ':', err && err.message);
+    }
+  }
+  // 同月同工段同编码：后文件覆盖（一般一月一工段一文件）；允许目录内只有部分工段
+  const byKey = new Map();
+  all.forEach((p) => {
+    byKey.set(getMonthlyPlanRowKey(p), p);
+  });
+  return {
+    month: Number(month) || 0,
+    plans: Array.from(byKey.values()),
+    files: usedFiles,
+    skippedBoards
+  };
+}
+
+/**
+ * 制造一部：用「生产运行计划/{月}/」各工段计划分解合并进该月 monthlyPlan（支持只交部分工段）。
+ * 制造二部看板格式另走 applyDept2BoardsFromRunPlanDirs。
+ */
+/** 强制读看板「月度生产计划」（含 auto）。仅写入切换快照，不改主流程对 auto 计划的不信任策略。 */
+function parseBoardMonthlyPlanForToggle(filePath, forcedMonth) {
+  if (!filePath || !fs.existsSync(filePath)) {
+    return { monthlyPlan: [], planMonthImported: 0, fileName: '' };
+  }
+  const wb = XLSX.readFile(filePath);
+  const planSheet = getPlanSheetName(wb);
+  if (!planSheet) return { monthlyPlan: [], planMonthImported: 0, fileName: path.basename(filePath) };
+  let planMonth = Number(forcedMonth) || 0;
+  if (!planMonth) {
+    planMonth = inferPlanMonthFromWorkbook(filePath, wb, planSheet);
+  }
+  if (!planMonth) {
+    planMonth = parseMonthFromFileName(filePath) || parseMonthFromText(path.basename(filePath)) || 0;
+  }
+  // 目录月优先时，进度表标题也可能带正确月份
+  if (!planMonth) {
+    const progressSheet = wb.SheetNames.find((s) => s === '生产进度表');
+    if (progressSheet) {
+      const progressRows = XLSX.utils.sheet_to_json(wb.Sheets[progressSheet], { header: 1, defval: null, raw: true });
+      const title = String((progressRows[0] && progressRows[0][0]) || '');
+      planMonth = parseMonthFromText(title) || 0;
+    }
+  }
+  if (!planMonth) return { monthlyPlan: [], planMonthImported: 0, fileName: path.basename(filePath) };
+  const planRows = XLSX.utils.sheet_to_json(wb.Sheets[planSheet], { header: 1, defval: null, raw: true });
+  let plans = parseMonthlyPlanRows(planRows, planMonth);
+  const progressSheet = wb.SheetNames.find(s => s === '生产进度表');
+  if (progressSheet) {
+    const progressRows = XLSX.utils.sheet_to_json(wb.Sheets[progressSheet], { header: 1, defval: null, raw: true });
+    plans = applyProgressRowsToPlans(plans, parseProgressPlanRows(progressRows));
+  }
+  if (Number(forcedMonth) > 0) {
+    plans = forceMonthlyPlanMonth(plans, forcedMonth);
+    planMonth = Number(forcedMonth);
+  }
+  return { monthlyPlan: plans, planMonthImported: planMonth, fileName: path.basename(filePath) };
+}
+
+function applyDept1ProductionRunPlans(dept) {
+  if (!dept) return null;
+  const monthDirs = listProductionRunPlanMonthDirs();
+  if (!monthDirs.length) return null;
+  // 覆盖前快照：若调用方已预写入看板计划，则保留；否则用当前 monthlyPlan
+  if (!(dept.monthlyPlanManual && dept.monthlyPlanManual.length)) {
+    dept.monthlyPlanManual = JSON.parse(JSON.stringify(dept.monthlyPlan || []));
+  }
+  const metaByCode = buildPlanMetaByCode(dept.monthlyPlan || []);
+  let applied = [];
+  const runRows = [];
+  monthDirs.forEach((item) => {
+    const parsed = parseProductionRunPlanMonthDir(item.dir, item.month, metaByCode);
+    if ((parsed.skippedBoards || []).length) {
+      console.log(
+        '  生产运行计划/' + item.month + '月: 跳过运营看板 ' + parsed.skippedBoards.length +
+        ' 个（改走二部看板路径）: ' + parsed.skippedBoards.join(', ')
+      );
+    }
+    if (!(parsed.plans || []).length) return;
+    // 部分工段：只替换本批已交工段，其它工段等后续文件补上
+    dept.monthlyPlan = mergeMonthlyPlansByWorkshops(dept.monthlyPlan || [], parsed.plans);
+    dept.planMonthImported = parsed.month;
+    runRows.push(...parsed.plans);
+    applied.push({
+      month: parsed.month,
+      rows: parsed.plans.length,
+      ton: Math.round(parsed.plans.reduce((s, p) => s + (Number(p.monthPlan) || 0), 0) * 100) / 100,
+      files: parsed.files
+    });
+  });
+  if (!applied.length) return null;
+  // 全量重建运行计划快照（目录内有几份工段就收录几份）
+  dept.monthlyPlanRun = runRows;
+  const latest = applied[applied.length - 1];
+  dept.planSourceFileName = '生产运行计划/' + latest.month + '月（' + latest.files.length + '个工段文件）';
+  dept.planFileName = dept.planSourceFileName;
+  dept.planSourceUpdatedAt = new Date().toISOString();
+  dept.planSourceKind = 'production_run_plan';
+  return applied;
+}
+
+/**
+ * 制造二部：仍用「运营看板」格式，可放在「生产运行计划/{月}/」里与一部工段文件并存。
+ * 只合并月度计划（不强行盖 OA），月份以目录月为准（文件名可能仍写上月）。
+ */
+function applyDept2BoardsFromRunPlanDirs(dept) {
+  if (!dept) return null;
+  const monthDirs = listProductionRunPlanMonthDirs();
+  if (!monthDirs.length) return null;
+  if (!(dept.monthlyPlanManual && dept.monthlyPlanManual.length)) {
+    dept.monthlyPlanManual = JSON.parse(JSON.stringify(dept.monthlyPlan || []));
+  }
+  const applied = [];
+  const runRows = [];
+  monthDirs.forEach((item) => {
+    const files = fs.readdirSync(item.dir)
+      .filter((f) => /\.xlsx?$/i.test(f) && !f.startsWith('~$'))
+      .map((f) => path.join(item.dir, f));
+    const monthPlans = [];
+    const used = [];
+    files.forEach((fp) => {
+      try {
+        const wb = XLSX.readFile(fp);
+        if (!isOpsBoardWorkbook(wb)) return;
+        // 文件名带「制造一部」的不归二部
+        if (/制造一部/.test(path.basename(fp)) && !/制造二部/.test(path.basename(fp))) return;
+        const parsed = parseBoardMonthlyPlanForToggle(fp, item.month);
+        if (!(parsed.monthlyPlan || []).length) {
+          console.warn('  [WARN] 生产运行计划二部看板无计划行:', path.basename(fp));
+          return;
+        }
+        const tagged = parsed.monthlyPlan.map((p) => Object.assign({}, p, {
+          sourceRunPlanFile: path.basename(fp)
+        }));
+        monthPlans.push(...tagged);
+        used.push(path.basename(fp));
+      } catch (err) {
+        console.warn('  [WARN] 解析二部运行计划看板失败', path.basename(fp) + ':', err && err.message);
+      }
+    });
+    if (!monthPlans.length) return;
+    const byKey = new Map();
+    monthPlans.forEach((p) => byKey.set(getMonthlyPlanRowKey(p), p));
+    const plans = Array.from(byKey.values());
+    dept.monthlyPlan = mergeMonthlyPlansByWorkshops(dept.monthlyPlan || [], plans);
+    dept.planMonthImported = item.month;
+    runRows.push(...plans);
+    applied.push({
+      month: item.month,
+      rows: plans.length,
+      ton: Math.round(plans.reduce((s, p) => s + (Number(p.monthPlan) || 0), 0) * 100) / 100,
+      files: used
+    });
+  });
+  if (!applied.length) return null;
+  const prevRun = (dept.monthlyPlanRun || []).filter((p) => {
+    const m = Number(p && p.month) || 0;
+    return !applied.some((a) => a.month === m);
+  });
+  dept.monthlyPlanRun = prevRun.concat(runRows);
+  const latest = applied[applied.length - 1];
+  dept.planSourceFileName = '生产运行计划/' + latest.month + '月（二部看板 ' + latest.files.length + ' 个）';
+  dept.planFileName = dept.planSourceFileName;
+  dept.planSourceUpdatedAt = new Date().toISOString();
+  dept.planSourceKind = 'production_run_plan';
+  return applied;
+}
+
 function appendUniqueReasonText(base, reason) {
   const text = String(base || '').trim();
   const next = String(reason || '').trim();
@@ -559,10 +1122,9 @@ function mergeBreakdownActualOnly(baseRows, supplementRows, getKey) {
     const key = getKey(row);
     const supplement = key ? supplementMap[key] : null;
     const next = Object.assign({}, row);
-    const baseActual = Number(next && next.actual) || 0;
-    const manualActual = Number(supplement && supplement.actual) || 0;
-    if (Math.abs(baseActual) <= 0 && Math.abs(manualActual) > 0) {
-      next.actual = Math.round(manualActual * 100) / 100;
+    // OA 以手工补充为准（有匹配行即覆盖，含 0）
+    if (supplement) {
+      next.actual = Math.round((Number(supplement.actual) || 0) * 100) / 100;
     }
     next.deviation = Math.round(((Number(next.actual) || 0) - (Number(next.planned) || 0)) * 100) / 100;
     return next;
@@ -580,25 +1142,20 @@ function mergeDailySupplement(baseDaily, supplementDaily) {
     if (!key) return;
     const manualActual = Number(row && row.actualIn) || 0;
     if (!map[key]) {
-      if (Math.abs(manualActual) > 0) {
-        map[key] = {
-          date: key,
-          sapIn: 0,
-          actualIn: Math.round(manualActual * 100) / 100,
-          planIn: 0,
-          ship: 0,
-          cumActual: 0,
-          cumPlan: 0,
-          diff: 0
-        };
-      }
+      map[key] = {
+        date: key,
+        sapIn: 0,
+        actualIn: Math.round(manualActual * 100) / 100,
+        planIn: Math.round((Number(row && row.planIn) || 0) * 100) / 100,
+        ship: 0,
+        cumActual: 0,
+        cumPlan: 0,
+        diff: 0
+      };
       return;
     }
-    const base = map[key];
-    const baseActual = Number(base && base.actualIn) || 0;
-    if (Math.abs(baseActual) <= 0 && Math.abs(manualActual) > 0) {
-      base.actualIn = Math.round(manualActual * 100) / 100;
-    }
+    // OA 入库只认手工补充；SAP/计划仍保留 auto
+    map[key].actualIn = Math.round(manualActual * 100) / 100;
   });
   return Object.values(map)
     .sort((a, b) => (Number(a && a.date) || 0) - (Number(b && b.date) || 0))
@@ -663,7 +1220,6 @@ function mergeWorkshopSupplement(baseWorkshops, supplementWorkshops) {
     const base = mergedMap[wid];
     if (!base) return;
     const manualActual = Number(sw && sw.actual) || 0;
-    const baseActual = Number(base && base.actual) || 0;
     const baseSap = Number(base && base.sap) || 0;
     const next = Object.assign({}, base, {
       id: wid,
@@ -683,10 +1239,10 @@ function mergeWorkshopSupplement(baseWorkshops, supplementWorkshops) {
     }
     const detailActual = sumBreakdownField(next.details, 'actual');
     const productActual = sumBreakdownField(next.products, 'actual');
+    // 工段在手工补充中出现时，OA 以手工为准
     const actual = Math.abs(productActual) > 0 ? productActual
       : Math.abs(detailActual) > 0 ? detailActual
-      : Math.abs(baseActual) <= 0 && Math.abs(manualActual) > 0 ? manualActual
-      : baseActual;
+      : manualActual;
     const sap = baseSap;
     next.actual = Math.round(actual * 100) / 100;
     next.sap = Math.round(sap * 100) / 100;
@@ -711,9 +1267,10 @@ function applyManualDeptSupplement(baseDept, manualDept, manualFilePath) {
       baseDept.monthly = recalcMonthlyActualFromDaily(baseDept.monthly || manualDept.monthly, baseDept.daily || []);
     } else {
       baseDept.monthly = (baseDept.monthly || []).map((item, idx) => {
-        const manualItem = (manualDept.monthly || [])[idx] || {};
+        const manualItem = (manualDept.monthly || [])[idx];
         const next = Object.assign({}, item);
-        if (Math.abs(Number(next.actual) || 0) <= 0 && Math.abs(Number(manualItem.actual) || 0) > 0) {
+        // 无日数据时，月度 OA(actual) 仍以手工补充为准
+        if (manualItem) {
           next.actual = Math.round((Number(manualItem.actual) || 0) * 100) / 100;
         }
         return next;
@@ -743,7 +1300,7 @@ function collectYieldSheetStages(filePath) {
   if (!filePath || !fs.existsSync(filePath)) return stages;
   try {
     const wb = XLSX.readFile(filePath);
-    const sheetName = wb.SheetNames.find(s => String(s).indexOf('产量') >= 0 && String(s).indexOf('日更') >= 0);
+    const sheetName = resolveDailySheetName(wb.SheetNames, '产量');
     if (!sheetName) return stages;
     const data = XLSX.utils.sheet_to_json(wb.Sheets[sheetName], { header: 1, defval: null });
     for (let i = 1; i < data.length; i++) {
@@ -803,6 +1360,164 @@ function buildCodeToSeriesMap(dept1, dept2) {
   return map;
 }
 
+/** Excel serial → {y,m,d}（UTC，避免本地时区把月末错日） */
+function serialToYmd(serial) {
+  const s = Number(serial) || 0;
+  if (!(s > 0)) return null;
+  const p = XLSX.SSF.parse_date_code(s);
+  if (!p || !(p.y > 1900) || !(p.m >= 1 && p.m <= 12) || !(p.d >= 1)) return null;
+  return { y: p.y, m: p.m, d: p.d };
+}
+function ymdToSerial(y, m, d) {
+  return Math.round((Date.UTC(Number(y), Number(m) - 1, Number(d)) - Date.UTC(1899, 11, 30)) / 86400000);
+}
+/** XIAOSHOU（ZSDR016）→ 按过账日汇总厂区发货吨 */
+function parseXiaoshouDailyShip(filePath) {
+  if (!filePath || !fs.existsSync(filePath)) return null;
+  const wb = XLSX.readFile(filePath);
+  const sheet = wb.Sheets[wb.SheetNames[0]];
+  const data = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: null, raw: true });
+  const header = data[0] || [];
+  const map = {};
+  header.forEach((h, i) => {
+    const key = String(h || '').replace(/\s+/g, '');
+    if (key && map[key] == null) map[key] = i;
+  });
+  function pick(names) {
+    for (let i = 0; i < names.length; i++) {
+      const k = String(names[i]).replace(/\s+/g, '');
+      if (map[k] != null) return map[k];
+    }
+    return -1;
+  }
+  const colDate = pick(['实际发货过账日期', '过账日期', '发货日期']);
+  const colQty = pick(['交货数量', '数量', '交货数量(KG)', '交货数量（KG）']);
+  if (colDate < 0 || colQty < 0) {
+    console.warn('  [WARN] XIAOSHOU 缺过账日/交货数量列:', path.basename(filePath));
+    return null;
+  }
+  const daily = {};
+  const monthly = {};
+  for (let i = 1; i < data.length; i++) {
+    const row = data[i];
+    if (!row) continue;
+    let ser = null;
+    const rawDate = row[colDate];
+    if (typeof rawDate === 'number' && rawDate > 30000 && rawDate < 60000) ser = Math.floor(rawDate);
+    else if (rawDate instanceof Date && !isNaN(rawDate.getTime())) {
+      ser = ymdToSerial(rawDate.getFullYear(), rawDate.getMonth() + 1, rawDate.getDate());
+    } else {
+      const s = String(rawDate == null ? '' : rawDate).trim();
+      const m = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+      if (m) ser = ymdToSerial(Number(m[1]), Number(m[2]), Number(m[3]));
+    }
+    if (!(ser > 0)) continue;
+    const kg = Number(row[colQty]);
+    if (!isFinite(kg) || kg === 0) continue;
+    const tons = kg / 1000;
+    daily[ser] = (daily[ser] || 0) + tons;
+    const ymd = serialToYmd(ser);
+    if (ymd) monthly[ymd.m] = (monthly[ymd.m] || 0) + tons;
+  }
+  Object.keys(daily).forEach(k => { daily[k] = Math.round(daily[k] * 100) / 100; });
+  Object.keys(monthly).forEach(k => { monthly[k] = Math.round(monthly[k] * 100) / 100; });
+  return { fileName: path.basename(filePath), daily, monthly };
+}
+/** 月度生产计划 daily[0]=1日… → 按 serial 汇总计划入库吨 */
+function buildPlanInBySerial(dept, dataYear) {
+  const year = Number(dataYear) || new Date().getFullYear();
+  const bySerial = {};
+  (dept && dept.monthlyPlan || []).forEach(plan => {
+    const month = Number(plan && plan.month) || 0;
+    if (!(month >= 1 && month <= 12)) return;
+    const daily = plan.daily || [];
+    for (let i = 0; i < Math.min(daily.length, 31); i++) {
+      const kg = Number(daily[i]) || 0;
+      if (Math.abs(kg) < 0.0001) continue;
+      const day = i + 1;
+      const serial = ymdToSerial(year, month, day);
+      bySerial[serial] = (bySerial[serial] || 0) + kg / 1000;
+    }
+  });
+  Object.keys(bySerial).forEach(k => { bySerial[k] = Math.round(bySerial[k] * 100) / 100; });
+  return bySerial;
+}
+/**
+ * 日跟踪主口径：SAP入库=CHANLIANG；发货=XIAOSHOU；计划=月度生产计划日分解；
+ * OA实际仅保留手工/历史已有值，不再依赖生产运营看板日表生成骨架。
+ */
+function rebuildDeptDailyFromSources(dept, options) {
+  if (!dept) return;
+  const opts = options || {};
+  const shipDaily = (opts.shipDaily && opts.shipDaily.daily) || opts.shipDaily || {};
+  const planBySerial = buildPlanInBySerial(dept, opts.dataYear);
+  const byDate = {};
+  // 先保留历史 OA / 计划 / 发货（若后续源无覆盖）
+  (dept.daily || []).forEach(d => {
+    const date = Number(d && d.date) || 0;
+    if (!(date > 0)) return;
+    byDate[date] = {
+      date,
+      sapIn: 0,
+      actualIn: Math.round((Number(d.actualIn) || 0) * 100) / 100,
+      planIn: Math.round((Number(d.planIn) || 0) * 100) / 100,
+      ship: Math.round((Number(d.ship) || 0) * 100) / 100,
+      cumActual: 0,
+      cumPlan: 0,
+      diff: 0
+    };
+  });
+  // CHANLIANG sapIn 为日入库权威；无行则建行（不再等生产运营看板）
+  Object.keys(opts.sapDaily || {}).forEach(serialKey => {
+    const date = Number(serialKey);
+    if (!(date > 0)) return;
+    if (!byDate[date]) {
+      byDate[date] = { date, sapIn: 0, actualIn: 0, planIn: 0, ship: 0, cumActual: 0, cumPlan: 0, diff: 0 };
+    }
+    byDate[date].sapIn = Math.round((Number(opts.sapDaily[serialKey]) || 0) * 100) / 100;
+  });
+  // 计划入库：有月度分解则覆盖
+  Object.keys(planBySerial).forEach(serialKey => {
+    const date = Number(serialKey);
+    if (!(date > 0)) return;
+    if (!byDate[date]) {
+      byDate[date] = { date, sapIn: 0, actualIn: 0, planIn: 0, ship: 0, cumActual: 0, cumPlan: 0, diff: 0 };
+    }
+    byDate[date].planIn = Math.round((Number(planBySerial[serialKey]) || 0) * 100) / 100;
+  });
+  // 发货：XIAOSHOU 覆盖（公司口径；合计视图合并时去重）
+  if (opts.applyCompanyShip) {
+    Object.keys(shipDaily).forEach(serialKey => {
+      const date = Number(serialKey);
+      if (!(date > 0)) return;
+      if (!byDate[date]) {
+        byDate[date] = { date, sapIn: 0, actualIn: 0, planIn: 0, ship: 0, cumActual: 0, cumPlan: 0, diff: 0 };
+      }
+      byDate[date].ship = Math.round((Number(shipDaily[serialKey]) || 0) * 100) / 100;
+    });
+  }
+  const sorted = Object.keys(byDate).map(Number).sort((a, b) => a - b);
+  let cumActual = 0;
+  let cumPlan = 0;
+  let prevMonth = 0;
+  dept.daily = sorted.map(date => {
+    const ymd = serialToYmd(date);
+    const mon = ymd ? ymd.m : 0;
+    if (mon !== prevMonth) {
+      cumActual = 0;
+      cumPlan = 0;
+      prevMonth = mon;
+    }
+    const row = byDate[date];
+    cumActual += Number(row.actualIn) || 0;
+    cumPlan += Number(row.planIn) || 0;
+    row.cumActual = Math.round(cumActual * 100) / 100;
+    row.cumPlan = Math.round(cumPlan * 100) / 100;
+    row.diff = Math.round(((Number(row.actualIn) || 0) - (Number(row.planIn) || 0)) * 100) / 100;
+    return row;
+  });
+}
+
 function applySapMetricsToDept(dept, metrics, viewMonth) {
   if (!dept || !metrics) return { excelDye: 0, sapDye: 0 };
   if (!Array.isArray(dept.monthly) || dept.monthly.length < 12) {
@@ -814,6 +1529,8 @@ function applySapMetricsToDept(dept, metrics, viewMonth) {
   for (let m = 1; m <= 12; m++) {
     dept.monthly[m - 1].dye = Number(metrics.monthly[m]) || 0;
   }
+  // sapIn 日骨架改由 rebuildDeptDailyFromSources 统一生成；此处只暂存 metrics 供后续重建
+  dept._sapDailyPending = Object.assign({}, metrics.daily || {});
   const byDate = {};
   (dept.daily || []).forEach(d => {
     if (d && d.date) byDate[d.date] = Object.assign({}, d);
@@ -884,6 +1601,11 @@ function applySapMetricsToDept(dept, metrics, viewMonth) {
     w.sap = round2((w.products || []).reduce((s, p) => s + (Number(p.sap) || 0), 0));
   });
   if ((metrics.seriesInbound || []).length) dept.seriesInbound = metrics.seriesInbound;
+  dept.workshopDailyInbound = metrics.byWorkshopDaily || {};
+  // 全月产品×工段 SAP，供看板切换月份时按查看月取数（避免把「查看月」写死进 products.sap）
+  if (metrics.byProduct && typeof metrics.byProduct === 'object') {
+    dept.sapProductByMonth = metrics.byProduct;
+  }
   dept.sapChanliangFileName = metrics.fileName;
   return { excelDye, sapDye: Number(metrics.monthly[viewMonth]) || 0 };
 }
@@ -927,7 +1649,88 @@ function overlayChanliangSap(dept1, dept2, options) {
   if (m2.skippedTons > 0.001) {
     console.log('  未入一部/二部工段白名单:', m2.skippedTons, 't', skippedTop.map(x => x.stage + '=' + x.tons).join(', '));
   }
+  // FAHUO 产品等级：按过账月+工段+旧物料挂到生产监控（1–3合格 / ≥4不合格）
+  try {
+    const fahuoPath = sapProdMetrics.findLatestFahuoFile(SRC);
+    if (fahuoPath) {
+      const gradeParsed = sapProdMetrics.parseFahuoGradeByProduct(fahuoPath);
+      const gradeSplit = sapProdMetrics.splitGradeByDeptStages(gradeParsed, stages1, stages2);
+      if (dept1) {
+        dept1.prodGradeByMonth = gradeSplit.dept1;
+        dept1.prodGradeFileName = gradeParsed.fileName;
+      }
+      if (dept2) {
+        dept2.prodGradeByMonth = gradeSplit.dept2;
+        dept2.prodGradeFileName = gradeParsed.fileName;
+      }
+      console.log('\n=== FAHUO 产品等级（几级品）===');
+      console.log('  文件:', gradeParsed.fileName, '明细行:', gradeParsed.rowCount);
+      const mKeys1 = Object.keys(gradeSplit.dept1 || {});
+      const mKeys2 = Object.keys(gradeSplit.dept2 || {});
+      console.log('  一部月份:', mKeys1.join(',') || '-', '| 二部月份:', mKeys2.join(',') || '-');
+    } else {
+      console.warn('  [WARN] 未找到 FAHUO_*.XLSX，跳过几级品合格率');
+    }
+  } catch (e) {
+    console.warn('  [WARN] FAHUO 产品等级解析失败:', (e && e.message) || e);
+  }
   return { fileName: parsed.fileName, dept1: m1, dept2: m2 };
+}
+
+/** 日跟踪改走 CHANLIANG + XIAOSHOU + 月计划，尽量不再依赖生产运营看板日表 */
+function finalizeDailyFromSapSources(dept1, dept2, options) {
+  const opts = options || {};
+  const ship = opts.shipDaily || null;
+  const dataYear = Number(opts.dataYear) || new Date().getFullYear();
+  function detectYearFromDaily(dept) {
+    for (let i = ((dept && dept.daily) || []).length - 1; i >= 0; i--) {
+      const ymd = serialToYmd((dept.daily[i] || {}).date);
+      if (ymd && ymd.y > 2000) return ymd.y;
+    }
+    return 0;
+  }
+  const year = dataYear || detectYearFromDaily(dept1) || detectYearFromDaily(dept2) || new Date().getFullYear();
+  rebuildDeptDailyFromSources(dept1, {
+    sapDaily: (dept1 && dept1._sapDailyPending) || {},
+    shipDaily: ship,
+    applyCompanyShip: true,
+    dataYear: year
+  });
+  rebuildDeptDailyFromSources(dept2, {
+    sapDaily: (dept2 && dept2._sapDailyPending) || {},
+    shipDaily: ship,
+    // 公司口径发货只落一部，避免合计按日相加翻倍；二部保留历史生产运营发货（若有）
+    applyCompanyShip: false,
+    dataYear: year
+  });
+  if (dept1) {
+    delete dept1._sapDailyPending;
+    if (ship && ship.fileName) dept1.shipXiaoshouFileName = ship.fileName;
+  }
+  if (dept2) delete dept2._sapDailyPending;
+  const nov1 = ((dept1 && dept1.daily) || []).filter(d => {
+    const ymd = serialToYmd(d.date);
+    return ymd && ymd.m === (Number(opts.viewMonth) || 0);
+  });
+  const nov2 = ((dept2 && dept2.daily) || []).filter(d => {
+    const ymd = serialToYmd(d.date);
+    return ymd && ymd.m === (Number(opts.viewMonth) || 0);
+  });
+  if (opts.viewMonth) {
+    const sap1 = nov1.reduce((s, r) => s + (Number(r.sapIn) || 0), 0);
+    const ship1 = nov1.reduce((s, r) => s + (Number(r.ship) || 0), 0);
+    const sap2 = nov2.reduce((s, r) => s + (Number(r.sapIn) || 0), 0);
+    console.log('\n=== 日跟踪口径（CHANLIANG/XIAOSHOU/月计划）===');
+    console.log('  发货源:', ship && ship.fileName ? ship.fileName : '无（保留历史日表发货）');
+    console.log(
+      '  ' + opts.viewMonth + '月 一部日行', nov1.length,
+      'SAP', Math.round(sap1 * 100) / 100, 't / 发货', Math.round(ship1 * 100) / 100, 't'
+    );
+    console.log(
+      '  ' + opts.viewMonth + '月 二部日行', nov2.length,
+      'SAP', Math.round(sap2 * 100) / 100, 't'
+    );
+  }
 }
 
 function detectLatestMonthFromDept(dept){
@@ -1534,6 +2337,27 @@ function parseProdFile(filePath) {
     if (workshops.length > 0) result.workshops = workshops;
   }
 
+  // 日表「实际入库」列为空时（制造二部 auto 常见），用生产进度表工段 OA 回填当月 monthly.actual
+  if (result.workshops && result.workshops.length && Array.isArray(result.monthly)) {
+    const wsOaSum = result.workshops.reduce((s, w) => s + (Number(w.actual) || 0), 0);
+    if (wsOaSum > 0.0001) {
+      let fillMonth = 0;
+      (result.daily || []).forEach(function (d) {
+        if ((Number(d.sapIn) || 0) <= 0 && (Number(d.actualIn) || 0) <= 0) return;
+        const dt = new Date((d.date - 25569) * 86400 * 1000);
+        if (!isNaN(dt.getTime())) fillMonth = dt.getMonth() + 1;
+      });
+      if (!fillMonth) {
+        const m = new Date().getMonth() + 1;
+        fillMonth = m;
+      }
+      const row = result.monthly[fillMonth - 1];
+      if (row && !(Number(row.actual) > 0.0001)) {
+        row.actual = Math.round(wsOaSum * 100) / 100;
+      }
+    }
+  }
+
   // Compute regions from workshops only if not already parsed from Excel
   if (result.workshops && (!result.regions || result.regions.length === 0)) {
     const regionMap = {};
@@ -1624,7 +2448,10 @@ function parseProdFile(filePath) {
     result.planSourceFileName = path.basename(filePath);
     result.planSourceUpdatedAt = result.actualSourceUpdatedAt;
   }
-  result.dataDate = '2026-05-20';
+  const dateParts = extractDatePartsFromName(path.basename(filePath));
+  result.dataDate = dateParts
+    ? (dateParts.year + '-' + String(dateParts.month).padStart(2, '0') + '-' + String(dateParts.day).padStart(2, '0'))
+    : '';
   return result;
 }
 
@@ -1680,8 +2507,11 @@ function parseZppr013DeepRows(rows) {
     semiAvail: pickHeaderIdx(map, ['半成品可用库存']),
     qicaiAvail: pickHeaderIdx(map, ['七彩可用库存']),
     shanghai: pickHeaderIdx(map, ['上海库']),
+    shanghaiTransit: pickHeaderIdx(map, ['上海在途货']),
     guangzhou: pickHeaderIdx(map, ['广州库']),
+    guangzhouTransit: pickHeaderIdx(map, ['广州在途货']),
     tianjin: pickHeaderIdx(map, ['天津库']),
+    tianjinTransit: pickHeaderIdx(map, ['天津在途货']),
     consignPlw: pickHeaderIdx(map, ['寄售仓库（普立万）', '寄售仓库(普立万)']),
     consignWs: pickHeaderIdx(map, ['寄售仓库（威士伯上海）', '寄售仓库(威士伯上海)']),
     consignWg: pickHeaderIdx(map, ['寄售仓库（威士伯广州）', '寄售仓库(威士伯广州)']),
@@ -1701,12 +2531,13 @@ function parseZppr013DeepRows(rows) {
     if (!row) continue;
     const code = String(row[ix.code] || '').trim();
     if (!code) continue;
-    const shanghai = kgToTon(cell(row, ix.shanghai));
-    const guangzhou = kgToTon(cell(row, ix.guangzhou));
-    const tianjin = kgToTon(cell(row, ix.tianjin));
+    const shanghai = roundTon(kgToTon(cell(row, ix.shanghai)) + kgToTon(cell(row, ix.shanghaiTransit)));
+    const guangzhou = roundTon(kgToTon(cell(row, ix.guangzhou)) + kgToTon(cell(row, ix.guangzhouTransit)));
+    const tianjin = roundTon(kgToTon(cell(row, ix.tianjin)) + kgToTon(cell(row, ix.tianjinTransit)));
     const consign = kgToTon(
       cell(row, ix.consignPlw) + cell(row, ix.consignWs) + cell(row, ix.consignWg) + cell(row, ix.consignUs)
     );
+    const totalStockRaw = ix.totalStock >= 0 ? kgToTon(cell(row, ix.totalStock)) : 0;
     out[code] = {
       anshan: kgToTon(cell(row, ix.anshan)),
       finishedStock: kgToTon(cell(row, ix.finishedStock)),
@@ -1729,7 +2560,9 @@ function parseZppr013DeepRows(rows) {
       tianjin,
       warehouse: roundTon(shanghai + guangzhou + tianjin),
       consign,
-      totalStock: kgToTon(cell(row, ix.totalStock))
+      totalStock: totalStockRaw > 0
+        ? totalStockRaw
+        : roundTon(kgToTon(cell(row, ix.anshan)) + kgToTon(cell(row, ix.powder)) + kgToTon(cell(row, ix.semiTotal)) + shanghai + guangzhou + tianjin + consign)
     };
   }
   return out;
@@ -2060,13 +2893,19 @@ function enrichInvDeepStructure(result, invWb) {
       deep.tianjin = p.tianjin || 0;
     }
     if (!(deep.anshan > 0) && (p.finished > 0)) deep.anshan = p.finished;
-    if (p.stock != null && !Number.isNaN(Number(p.stock)) && (Number(p.stock) !== 0 || !(deep.totalStock > 0))) {
-      deep.totalStock = roundTon(p.stock);
-    } else if (!(deep.totalStock > 0)) {
+    if (!(deep.totalStock > 0)) {
       deep.totalStock = roundTon(
         (deep.anshan || 0) + (deep.powder || 0) + (deep.semiTotal || 0) +
         (deep.warehouse || 0) + (deep.consign || 0)
       );
+    }
+    // 总库存权威口径：KUCUN/ZPPR「总库存」，不用页签（一）合计（模板含手工 ± 修正）
+    if (deep.totalStock > 0) {
+      p.stock = roundTon(deep.totalStock);
+      p.warnTotal = p.stock;
+    } else if (p.stock > 0) {
+      deep.totalStock = roundTon(p.stock);
+      p.warnTotal = p.stock;
     }
     p.deep = deep;
     deepCount++;
@@ -2134,6 +2973,95 @@ function findLatestSapExportFile(predicates) {
   }
   scored.sort((a, b) => (b.rank - a.rank) || (b.mtime - a.mtime));
   return scored.length ? scored[0].fullPath : null;
+}
+function findLatestKucunExport() {
+  return findLatestSapExportFile([(name) => /^KUCUN_/i.test(name)]);
+}
+function sumInvProductFields(products) {
+  const sub = { finished: 0, powder: 0, semi: 0, shanghai: 0, guangzhou: 0, tianjin: 0, consign: 0, stock: 0 };
+  (products || []).forEach(p => {
+    sub.finished = roundTon(sub.finished + (p.finished || 0));
+    sub.powder = roundTon(sub.powder + (p.powder || 0));
+    sub.semi = roundTon(sub.semi + (p.semi || 0));
+    sub.shanghai = roundTon(sub.shanghai + (p.shanghai || 0));
+    sub.guangzhou = roundTon(sub.guangzhou + (p.guangzhou || 0));
+    sub.tianjin = roundTon(sub.tianjin + (p.tianjin || 0));
+    sub.consign = roundTon(sub.consign + (p.consign || 0));
+    sub.stock = roundTon(sub.stock + (p.stock || 0));
+  });
+  return sub;
+}
+function buildInvProductFromZpprDeep(code, deep) {
+  const stock = deep.totalStock > 0
+    ? deep.totalStock
+    : roundTon((deep.anshan || 0) + (deep.powder || 0) + (deep.semiTotal || 0) + (deep.warehouse || 0) + (deep.consign || 0));
+  return {
+    code,
+    finished: deep.anshan || 0,
+    powder: deep.powder || 0,
+    semi: deep.semiTotal || 0,
+    shanghai: deep.shanghai || 0,
+    guangzhou: deep.guangzhou || 0,
+    tianjin: deep.tianjin || 0,
+    consign: deep.consign || 0,
+    stock,
+    category: '',
+    name: code,
+    change: 0,
+    daily: 0,
+    warnTotal: stock
+  };
+}
+function loadZppr013DeepMapFromFile(filePath) {
+  if (!filePath || !fs.existsSync(filePath)) return null;
+  try {
+    const wb = XLSX.readFile(filePath);
+    const rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, defval: null });
+    return parseZppr013DeepRows(rows) || parseZppr013LegacyRows(rows);
+  } catch (e) {
+    return null;
+  }
+}
+/** 从 SAP KUCUN 汇总导出直读库存（替代 26年库存报表 auto） */
+function parseInvFromSapExports(kucunFile) {
+  const deepMap = loadZppr013DeepMapFromFile(kucunFile);
+  if (!deepMap || !Object.keys(deepMap).length) return null;
+  const dyeProducts = [];
+  const interProducts = [];
+  Object.keys(deepMap).forEach(code => {
+    const product = buildInvProductFromZpprDeep(code, deepMap[code]);
+    if (/^(PP|APP|PS[A-Z])/.test(code)) dyeProducts.push(product);
+    else if (/^(PZ|APZ|PAX)/.test(code)) interProducts.push(product);
+  });
+  const filterZero = (arr) => arr.filter(p => p.stock !== 0 || p.finished > 0 || p.semi > 0 || p.powder > 0);
+  const dyeFiltered = filterZero(dyeProducts);
+  const interFiltered = filterZero(interProducts);
+  const dyeSubtotal = sumInvProductFields(dyeFiltered);
+  const interSubtotal = sumInvProductFields(interFiltered);
+  const grandTotal = sumInvProductFields(dyeFiltered.concat(interFiltered));
+  const result = {
+    loaded: true,
+    fileName: path.basename(kucunFile),
+    sourceType: 'sap_kucun',
+    kucunFileName: path.basename(kucunFile),
+    summary: {
+      '七彩产成品': grandTotal.finished,
+      '半成品': grandTotal.semi,
+      '粉料在产': grandTotal.powder,
+      '上海库': grandTotal.shanghai,
+      '广州库': grandTotal.guangzhou,
+      '天津库': grandTotal.tianjin
+    },
+    dyeSubtotal,
+    interSubtotal,
+    grandTotal,
+    dyeProducts: dyeFiltered,
+    interProducts: interFiltered,
+    products: dyeFiltered.concat(interFiltered)
+  };
+  enrichInvDeepStructure(result, null);
+  result.products = result.dyeProducts.concat(result.interProducts);
+  return result;
 }
 
 // ============================================================
@@ -2297,16 +3225,80 @@ function parseInvFile(filePath) {
   return result;
 }
 
-/** 轻量读取库存报表总库存（吨），供多期历史周转计算 */
+/** 轻量读取 KUCUN 汇总总库存（吨），供多期历史周转计算 */
+function parseKucunStockSnapshot(filePath) {
+  const base = path.basename(filePath);
+  const parts = extractDatePartsFromName(base);
+  if (!parts) return null;
+  const year = parts.year;
+  const mm = parts.month;
+  const dd = parts.day;
+  if (mm < 1 || mm > 12 || dd < 1 || dd > 31) return null;
+  const rank = year * 10000 + mm * 100 + dd;
+  const deepMap = loadZppr013DeepMapFromFile(filePath);
+  if (!deepMap) return null;
+  let stock = 0;
+  let finished = 0;
+  const byCode = {};
+  Object.keys(deepMap).forEach(code => {
+    const d = deepMap[code];
+    const codeStock = roundTon(d.totalStock || 0);
+    stock = roundTon(stock + codeStock);
+    if (/^(PP|APP|PS[A-Z])/.test(code)) finished = roundTon(finished + (d.anshan || 0));
+    if (codeStock > 0 || (d.anshan || 0) > 0 || (d.finishedStock || 0) > 0) {
+      byCode[code] = codeStock;
+    }
+  });
+  if (!(stock > 0)) return null;
+  const date = year + '-' + String(mm).padStart(2, '0') + '-' + String(dd).padStart(2, '0');
+  return {
+    date,
+    year,
+    month: mm,
+    day: dd,
+    rank,
+    fileName: base,
+    stock,
+    finished,
+    byCode
+  };
+}
+/** @deprecated 回退：旧库存报表页签（一）总合计（含模板手工修正，勿作权威口径） */
 function parseInvStockSnapshot(filePath) {
   const base = path.basename(filePath);
-  const rank = extractDateRankFromName(base);
-  if (!rank) return null;
-  const mm = Math.floor(rank / 100);
-  const dd = rank % 100;
+  const parts = extractDatePartsFromName(base);
+  if (!parts) return null;
+  const year = parts.year;
+  const mm = parts.month;
+  const dd = parts.day;
   if (mm < 1 || mm > 12 || dd < 1 || dd > 31) return null;
-  const year = 2026;
+  const rank = year * 10000 + mm * 100 + dd;
   const wb = XLSX.readFile(filePath);
+  const detailSheet = wb.SheetNames.find(s => s && s.indexOf('（二）') >= 0 && s.indexOf('ZPPR013') >= 0);
+  if (detailSheet) {
+    const rows = XLSX.utils.sheet_to_json(wb.Sheets[detailSheet], { header: 1, defval: null });
+    const deepMap = parseZppr013DeepRows(rows) || parseZppr013LegacyRows(rows);
+    if (deepMap) {
+      let stock = 0;
+      let finished = 0;
+      const byCode = {};
+      Object.keys(deepMap).forEach(code => {
+        const d = deepMap[code];
+        const codeStock = roundTon(d.totalStock || 0);
+        stock = roundTon(stock + codeStock);
+        if (/^(PP|APP|PS[A-Z])/.test(code)) finished = roundTon(finished + (d.anshan || 0));
+        if (codeStock > 0 || (d.anshan || 0) > 0 || (d.finishedStock || 0) > 0) {
+          byCode[code] = codeStock;
+        }
+      });
+      if (stock > 0) {
+        return {
+          date: year + '-' + String(mm).padStart(2, '0') + '-' + String(dd).padStart(2, '0'),
+          year, month: mm, day: dd, rank, fileName: base, stock, finished, byCode
+        };
+      }
+    }
+  }
   const summarySheet = wb.SheetNames.find(s => s && s.indexOf('库存报表') >= 0 && s.indexOf('（一）') >= 0);
   if (!summarySheet) return null;
   const data = XLSX.utils.sheet_to_json(wb.Sheets[summarySheet], { header: 1, defval: null });
@@ -2343,37 +3335,57 @@ function parseInvStockSnapshot(filePath) {
 }
 
 function collectInvHistorySnapshots() {
+  const byRank = new Map();
+  const kucunDir = path.join(SRC, 'SAP导出');
+  if (fs.existsSync(kucunDir)) {
+    fs.readdirSync(kucunDir).forEach(name => {
+      if (!/^KUCUN_/i.test(name) || !/\.xlsx?$/i.test(name) || name.startsWith('~$')) return;
+      const rank = extractDateRankFromName(name);
+      if (!rank) return;
+      byRank.set(rank, { name, fullPath: path.join(kucunDir, name), fromKucun: true, rank });
+    });
+  }
   const dir = path.join(SRC, '制造一部');
   const autoDir = path.join(dir, 'auto');
-  const scanDirs = [dir];
-  if (fs.existsSync(autoDir)) scanDirs.push(autoDir);
-  const byRank = new Map();
-  scanDirs.forEach(scanDir => {
+  [dir, autoDir].forEach(scanDir => {
     if (!fs.existsSync(scanDir)) return;
     const fromAuto = scanDir === autoDir;
     fs.readdirSync(scanDir).forEach(name => {
-      if (!name.startsWith('26年库存报表') || !/\.xlsx?$/i.test(name) || name.startsWith('~$')) return;
+      if (!/库存报表/.test(name) || !/\.xlsx?$/i.test(name) || name.startsWith('~$')) return;
       const rank = extractDateRankFromName(name);
       if (!rank) return;
-      const fullPath = path.join(scanDir, name);
       const prev = byRank.get(rank);
-      // 同日优先 auto（与主库存口径一致）
+      if (prev && prev.fromKucun) return;
+      const fullPath = path.join(scanDir, name);
       if (!prev || (fromAuto && !prev.fromAuto)) {
         byRank.set(rank, { name, fullPath, fromAuto, rank });
       }
     });
   });
   const snaps = [];
+  const productHistory = {};
   Array.from(byRank.values())
     .sort((a, b) => a.rank - b.rank)
     .forEach(m => {
       try {
-        const snap = parseInvStockSnapshot(m.fullPath);
-        if (snap) snaps.push(snap);
+        const snap = m.fromKucun
+          ? parseKucunStockSnapshot(m.fullPath)
+          : parseInvStockSnapshot(m.fullPath);
+        if (!snap) return;
+        const byCode = snap.byCode || null;
+        if (byCode) {
+          Object.keys(byCode).forEach(code => {
+            if (!productHistory[code]) productHistory[code] = [];
+            productHistory[code].push({ date: snap.date, stock: byCode[code] });
+          });
+          delete snap.byCode;
+        }
+        snaps.push(snap);
       } catch (e) {
         console.warn('  [WARN] 库存快照解析失败:', m.name, e.message);
       }
     });
+  snaps.productHistory = productHistory;
   return snaps;
 }
 
@@ -2382,9 +3394,15 @@ function daysInMonth(year, month) {
 }
 
 function pickMonthEndInvSnap(history, year, month) {
-  const startRank = month * 100 + 1;
-  const endRank = month * 100 + daysInMonth(year, month);
-  const inMonth = (history || []).filter(h => h.year === year && h.rank >= startRank && h.rank <= endRank);
+  const y = Number(year) || new Date().getFullYear();
+  const m = Number(month) || 0;
+  const startRank = y * 10000 + m * 100 + 1;
+  const endRank = y * 10000 + m * 100 + daysInMonth(y, m);
+  const inMonth = (history || []).filter(h => {
+    const hr = Number(h && h.rank) || 0;
+    if (hr >= 10000101) return hr >= startRank && hr <= endRank;
+    return Number(h && h.year) === y && hr >= (m * 100 + 1) && hr <= (m * 100 + daysInMonth(y, m));
+  });
   if (!inMonth.length) return null;
   return inMonth[inMonth.length - 1];
 }
@@ -2412,10 +3430,11 @@ function buildQtyInventoryTurnover(history, sc) {
 
   const scMonths = (sc && sc.allMonths) || [];
   const months = [];
+  const dataYear = (snaps.length ? Number(snaps[snaps.length - 1].year) : 0) || new Date().getFullYear();
   scMonths.forEach(entry => {
     const month = Number(entry.month) || 0;
     if (month < 1 || month > 12) return;
-    const year = 2026;
+    const year = dataYear;
     const ship = Number((((entry.metrics || {})['厂区发货'] || {}).monthly)) || 0;
     if (!(ship > 0)) return;
     const end = pickMonthEndInvSnap(snaps, year, month);
@@ -2425,9 +3444,13 @@ function buildQtyInventoryTurnover(history, sc) {
     let begin = monthEnds.get(prevYear + '-' + prevMonth) || null;
     let beginApprox = false;
     if (!begin) {
-      const startRank = month * 100 + 1;
-      const endRank = month * 100 + daysInMonth(year, month);
-      const inMonth = snaps.filter(h => h.year === year && h.rank >= startRank && h.rank <= endRank);
+      const startRank = year * 10000 + month * 100 + 1;
+      const endRank = year * 10000 + month * 100 + daysInMonth(year, month);
+      const inMonth = snaps.filter(h => {
+        const hr = Number(h && h.rank) || 0;
+        if (hr >= 10000101) return hr >= startRank && hr <= endRank;
+        return Number(h && h.year) === year && hr >= (month * 100 + 1) && hr <= (month * 100 + daysInMonth(year, month));
+      });
       if (inMonth.length >= 2) {
         begin = inMonth[0];
         beginApprox = true;
@@ -2518,24 +3541,32 @@ function parseSCFile(filePath, preferredCurrentMonth) {
     '库存数据': '库存数据'
   };
 
-  const monthSheets = ['1月看板','2月看板','3月看板','4月看板','5月看板','6月看板',
-    '7月看板','8月看板','9月看板','10月看板','11月看板','12月看板'];
+  // 物流表常见笔误：「11月看版.」；2026 稿多带尾点，且旧「11月看板」常被 Hidden
+  function findScMonthSheet(monthNum) {
+    const names = wb.SheetNames || [];
+    const reDot = new RegExp('^' + monthNum + '月看[板版]\\.?$');
+    const rePlain = new RegExp('^' + monthNum + '月看[板版]$');
+    const norm = (s) => String(s || '').trim();
+    let sheet = names.find((s) => /\.$/.test(norm(s)) && reDot.test(norm(s)) && isVisibleSheet(s));
+    if (!sheet) sheet = names.find((s) => reDot.test(norm(s)) && isVisibleSheet(s));
+    if (!sheet) sheet = names.find((s) => rePlain.test(norm(s)) && isVisibleSheet(s));
+    if (!sheet) sheet = names.find((s) => /\.$/.test(norm(s)) && reDot.test(norm(s)));
+    if (!sheet) sheet = names.find((s) => reDot.test(norm(s)) || rePlain.test(norm(s)));
+    return sheet || null;
+  }
 
   const allMonths = [];
 
-  for (let mi = 0; mi < monthSheets.length; mi++) {
-    const sheetName = monthSheets[mi];
+  for (let mi = 0; mi < 12; mi++) {
     const monthNum = mi + 1;
-    // Prefer 2026 version (with trailing dot) over 2025 version
-    let sheet = wb.SheetNames.find(s => s === sheetName + '.' && isVisibleSheet(s));
-    if (!sheet) sheet = wb.SheetNames.find(s => s === sheetName && isVisibleSheet(s));
+    const sheet = findScMonthSheet(monthNum);
     if (!sheet) continue;
 
     const data = XLSX.utils.sheet_to_json(wb.Sheets[sheet], { header: 1, defval: null });
     if (!data || data.length < 2) continue;
 
     // Determine number of daily data columns from row 0 date headers
-    const daysInMonth = new Date(2026, monthNum, 0).getDate(); // 28-31
+    const daysInMonth = new Date(new Date().getFullYear(), monthNum, 0).getDate(); // 28-31
     const row0 = data[0] || [];
     let numDailyCols = 0;
     for (let j = 2; j < row0.length; j++) {
@@ -2837,6 +3868,7 @@ function makeMaterialAccumulator(key) {
     locations: new Set(),
     suppliers: new Set(),
     units: new Set(),
+    locMap: {},
     availableKg: 0,
     totalKg: 0,
     safeStockKg: 0,
@@ -2847,6 +3879,20 @@ function makeMaterialAccumulator(key) {
   };
 }
 function finalizeMaterialAccumulator(acc) {
+  const locDetails = Object.keys(acc.locMap || {}).map(k => {
+    const r = acc.locMap[k];
+    return {
+      plant: r.plant || '',
+      loc: r.loc || '',
+      locDesc: r.locDesc || '',
+      grade: r.grade || null,
+      gradeLabel: r.gradeLabel || '',
+      availableKg: round2(r.availableKg || 0),
+      totalKg: round2(r.totalKg || 0),
+      available: kgToTon(r.availableKg || 0),
+      total: kgToTon(r.totalKg || 0)
+    };
+  }).sort((a, b) => (b.available || 0) - (a.available || 0) || (b.total || 0) - (a.total || 0));
   return {
     key: acc.key,
     materialCodes: Array.from(acc.materialCodes),
@@ -2857,6 +3903,7 @@ function finalizeMaterialAccumulator(acc) {
     locations: Array.from(acc.locations),
     suppliers: Array.from(acc.suppliers),
     units: Array.from(acc.units),
+    locDetails,
     availableKg: round2(acc.availableKg),
     totalKg: round2(acc.totalKg),
     available: kgToTon(acc.availableKg),
@@ -2883,19 +3930,39 @@ function aggregateMaterialRows(rows, cfg) {
       acc = makeMaterialAccumulator(key);
       map.set(key, acc);
     }
+    const plant = String(cfg.plantCol >= 0 ? (row[cfg.plantCol] || '') : '').trim();
+    const loc = String(cfg.locationCol >= 0 ? (row[cfg.locationCol] || '') : '').trim();
+    const locDesc = String(cfg.locDescCol >= 0 ? (row[cfg.locDescCol] || '') : '').trim();
+    const gNum = cfg.gradeCol >= 0 ? keyInterNormGrade(row[cfg.gradeCol]) : 0;
+    const gDesc = cfg.gradeDescCol >= 0 ? row[cfg.gradeDescCol] : '';
+    const gLabel = keyInterGradeLabel(gNum, gDesc);
+    const availKg = Number(row[cfg.availableCol]) || 0;
+    const totKg = Number(row[cfg.totalCol]) || 0;
     addNonEmpty(acc.materialCodes, materialCode);
     addNonEmpty(acc.names, row[cfg.nameCol]);
-    addNonEmpty(acc.plants, row[cfg.plantCol]);
-    addNonEmpty(acc.locations, row[cfg.locationCol]);
+    addNonEmpty(acc.plants, plant);
+    addNonEmpty(acc.locations, loc);
     addNonEmpty(acc.suppliers, row[cfg.supplierCol]);
     addNonEmpty(acc.units, row[cfg.unitCol]);
-    acc.availableKg += Number(row[cfg.availableCol]) || 0;
-    acc.totalKg += Number(row[cfg.totalCol]) || 0;
+    acc.availableKg += availKg;
+    acc.totalKg += totKg;
     acc.safeStockKg = Math.max(acc.safeStockKg, Number(row[cfg.safeStockCol]) || 0);
     acc.minSafeStockKg = Math.max(acc.minSafeStockKg, Number(row[cfg.minSafeStockCol]) || 0);
     acc.price = Math.max(acc.price, Number(row[cfg.priceCol]) || 0);
     acc.purchaseLeadDays = Math.max(acc.purchaseLeadDays, Number(row[cfg.leadTimeCol]) || 0);
     acc.rowCount += 1;
+    const lk = (plant || '-') + '/' + (loc || '-') + '/' + (gNum || 0);
+    if (!acc.locMap[lk]) {
+      acc.locMap[lk] = {
+        plant, loc, locDesc, grade: gNum || null, gradeLabel: gLabel,
+        availableKg: 0, totalKg: 0
+      };
+    }
+    acc.locMap[lk].availableKg += availKg;
+    acc.locMap[lk].totalKg += totKg;
+    if (locDesc && !acc.locMap[lk].locDesc) acc.locMap[lk].locDesc = locDesc;
+    if (gLabel) acc.locMap[lk].gradeLabel = gLabel;
+    if (gNum) acc.locMap[lk].grade = gNum;
   }
   return map;
 }
@@ -2922,6 +3989,9 @@ function parseRawMaterialStockFile(filePath) {
   const unitCol = col(['单位']) >= 0 ? col(['单位']) : 10;
   const oldCodeCol = col(['旧物料号']) >= 0 ? col(['旧物料号']) : 19;
   const plantCol = col(['工厂']) >= 0 ? col(['工厂']) : 27;
+  const locDescCol = col(['库位描述']);
+  const gradeCol = col(['产品等级']);
+  const gradeDescCol = col(['等级描述']);
   const evalCol = col(['评估类']);
   const supplierCol = col(['供应商']) >= 0 ? col(['供应商']) : 103;
   const priceCol = col(['单价', '移动平均价']) >= 0 ? col(['单价', '移动平均价']) : 44;
@@ -2948,6 +4018,9 @@ function parseRawMaterialStockFile(filePath) {
     materialCodeCol,
     nameCol,
     locationCol,
+    locDescCol,
+    gradeCol,
+    gradeDescCol,
     availableCol,
     totalCol,
     unitCol,
@@ -3185,7 +4258,7 @@ function buildRawMaterialData(stockFile, reportFile, planFile, safeStockFile) {
     const reportItem = report.map.get(key) || null;
     const planItem = plan.map.get(key) || null;
     const cItem = constraint.map.get(key) || null;
-    const live = stockItem || reportItem || { availableKg: 0, totalKg: 0, available: 0, total: 0, name: key, price: 0, purchaseLeadDays: 0, materialCodes: [], plants: [], locations: [], suppliers: [], units: [] };
+    const live = stockItem || reportItem || { availableKg: 0, totalKg: 0, available: 0, total: 0, name: key, price: 0, purchaseLeadDays: 0, materialCodes: [], plants: [], locations: [], suppliers: [], units: [], locDetails: [] };
     const safeStockKg = Math.max(
       Number(cItem && cItem.safeStockKg) || 0,
       Number(planItem && planItem.safeStockKg) || 0,
@@ -3231,6 +4304,7 @@ function buildRawMaterialData(stockFile, reportFile, planFile, safeStockFile) {
       purchaseLeadDays: round2((cItem && cItem.purchaseLeadDays) || live.purchaseLeadDays || 0),
       plants: live.plants || [],
       locations: live.locations || [],
+      locDetails: (stockItem && stockItem.locDetails) || live.locDetails || [],
       suppliers: cItem && cItem.supplier ? [cItem.supplier] : (live.suppliers || []),
       exclusive: !!(cItem && cItem.exclusive),
       oilLinked: !!(cItem && cItem.oilLinked),
@@ -3312,9 +4386,42 @@ function buildRawMaterialData(stockFile, reportFile, planFile, safeStockFile) {
       };
       return out;
     })(),
+    productHistory: {},
     summary,
     items
   };
+}
+
+/** 从 YUANLIAO_Z100_* 日导汇总原料单品可用库存曲线（与监控库位口径一致） */
+function collectRawMaterialProductHistory(limitNewest) {
+  const files = listSapExportMatches(name => /^YUANLIAO_Z100_/i.test(name), limitNewest || 60);
+  const productHistory = {};
+  let snapCount = 0;
+  files.forEach(f => {
+    try {
+      if (!(f.rank > 0)) return;
+      const ymd = ymdFromDateRank(f.rank) || extractDatePartsFromName(f.name);
+      if (!ymd) return;
+      const mm = ymd.month;
+      const dd = ymd.day;
+      if (mm < 1 || mm > 12 || dd < 1 || dd > 31) return;
+      const parsed = parseRawMaterialStockFile(f.fullPath);
+      if (!parsed || !parsed.loaded) return;
+      const date = ymd.year + '-' + String(mm).padStart(2, '0') + '-' + String(dd).padStart(2, '0');
+      (parsed.items || []).forEach(item => {
+        const key = String((item && item.key) || '').trim();
+        if (!key) return;
+        const stock = Number(item.available);
+        if (!isFinite(stock)) return;
+        if (!productHistory[key]) productHistory[key] = [];
+        productHistory[key].push({ date, stock: round2(stock) });
+      });
+      snapCount += 1;
+    } catch (e) {
+      console.warn('  [WARN] 原料库存快照失败:', f.name, e.message);
+    }
+  });
+  return { productHistory, snapCount, fileCount: files.length };
 }
 
 // ============================================================
@@ -3688,6 +4795,20 @@ function isWorkshopLoc(loc) {
   return /^6/.test(String(loc || '').trim());
 }
 
+function keyInterGradeLabel(g, desc) {
+  const d = String(desc || '').trim();
+  if (d) return d;
+  const m = { 1: '优等品', 2: '一级品', 3: '二级品', 4: '三级品', 5: '四级品', 6: '五级品', 7: '六级品' };
+  return m[g] || (g > 0 ? ('等级' + g) : '');
+}
+function keyInterNormGrade(v) {
+  const n = parseFloat(String(v == null ? '' : v).replace(/\s+/g, ''));
+  return (Number.isFinite(n) && n > 0) ? Math.round(n) : 0;
+}
+function ensureKeyInterPlantRow(bag, pk, base) {
+  if (!bag[pk]) bag[pk] = Object.assign({ stock: 0, avail: 0 }, base);
+  return bag[pk];
+}
 function accumulateKeyInterStock(rows, buckets, extra) {
   extra = extra || {};
   const allow = extra.keys && extra.keys.length ? extra.keys : null;
@@ -3705,6 +4826,8 @@ function accumulateKeyInterStock(rows, buckets, extra) {
   const iFr = pickHeaderIdx(map, ['冻结库存']);
   const iVendor = pickHeaderIdx(map, ['供应商名称']);
   const iVendor2 = pickHeaderIdx(map, ['供应商']);
+  const iGrade = pickHeaderIdx(map, ['产品等级']);
+  const iGradeDesc = pickHeaderIdx(map, ['等级描述']);
   for (let i = 1; i < rows.length; i++) {
     const row = rows[i];
     if (!row) continue;
@@ -3723,17 +4846,24 @@ function accumulateKeyInterStock(rows, buckets, extra) {
     const plant = String(iPlant >= 0 ? row[iPlant] : '').trim();
     const loc = String(iLoc >= 0 ? row[iLoc] : '').trim();
     const locDesc = String(iLocDesc >= 0 ? row[iLocDesc] : '').trim();
+    const gNum = iGrade >= 0 ? keyInterNormGrade(row[iGrade]) : 0;
+    const gDesc = iGradeDesc >= 0 ? row[iGradeDesc] : '';
+    const gLabel = keyInterGradeLabel(gNum, gDesc);
     const vendor = String(iVendor >= 0 ? row[iVendor] : (iVendor2 >= 0 ? row[iVendor2] : '')).trim();
     const workshop = isWorkshopLoc(loc);
-    const pk = (plant || '-') + '/' + (loc || '-');
+    const pk = (plant || '-') + '/' + (loc || '-') + '/' + (gNum || 0);
     const tianzheng = !!(extra.asTianzheng || isTianzhengText(vendor, locDesc, extra.hint) || isTianzhengPlant(plant));
     if (tianzheng) {
       if (!workshop) b.tianzhengStock = roundTon(b.tianzhengStock + stock);
       b.rows += 1;
-      if (!b.tianzhengPlants[pk]) b.tianzhengPlants[pk] = { plant: plant, loc: loc, locDesc: locDesc, stock: 0, avail: 0, workshop: workshop };
-      b.tianzhengPlants[pk].stock = roundTon(b.tianzhengPlants[pk].stock + stock);
-      b.tianzhengPlants[pk].avail = roundTon(b.tianzhengPlants[pk].avail + avail);
-      if (workshop) b.tianzhengPlants[pk].workshop = true;
+      const rowTz = ensureKeyInterPlantRow(b.tianzhengPlants, pk, {
+        plant: plant, loc: loc, locDesc: locDesc, workshop: workshop, grade: gNum || null, gradeLabel: gLabel
+      });
+      rowTz.stock = roundTon(rowTz.stock + stock);
+      rowTz.avail = roundTon(rowTz.avail + avail);
+      if (workshop) rowTz.workshop = true;
+      if (gLabel) rowTz.gradeLabel = gLabel;
+      if (gNum) rowTz.grade = gNum;
       continue;
     }
     const xinli = isXinliText(vendor, locDesc, extra.hint) || isXinliPlant(plant);
@@ -3741,9 +4871,14 @@ function accumulateKeyInterStock(rows, buckets, extra) {
     if (xinli) {
       if (!workshop) b.xinliStock = roundTon(b.xinliStock + stock);
       b.rows += 1;
-      if (!b.plants[pk]) b.plants[pk] = { plant: plant, loc: loc, locDesc: locDesc, stock: 0, avail: 0, xinli: true, workshop: workshop };
-      b.plants[pk].stock = roundTon(b.plants[pk].stock + stock);
-      if (workshop) b.plants[pk].workshop = true;
+      const rowXl = ensureKeyInterPlantRow(b.plants, pk, {
+        plant: plant, loc: loc, locDesc: locDesc, xinli: true, workshop: workshop, grade: gNum || null, gradeLabel: gLabel
+      });
+      rowXl.stock = roundTon(rowXl.stock + stock);
+      rowXl.avail = roundTon(rowXl.avail + avail);
+      if (workshop) rowXl.workshop = true;
+      if (gLabel) rowXl.gradeLabel = gLabel;
+      if (gNum) rowXl.grade = gNum;
       continue;
     }
     const hydro = /加氢/.test(locDesc);
@@ -3755,15 +4890,19 @@ function accumulateKeyInterStock(rows, buckets, extra) {
       if (hydro) b.hydroStock = roundTon((b.hydroStock || 0) + stock);
     }
     b.rows += 1;
-    if (!b.plants[pk]) b.plants[pk] = { plant: plant, loc: loc, locDesc: locDesc, stock: 0, avail: 0, workshop: workshop, hydro: hydro };
-    b.plants[pk].stock = roundTon(b.plants[pk].stock + stock);
-    b.plants[pk].avail = roundTon(b.plants[pk].avail + avail);
-    if (workshop) b.plants[pk].workshop = true;
-    if (hydro) b.plants[pk].hydro = true;
+    const rowP = ensureKeyInterPlantRow(b.plants, pk, {
+      plant: plant, loc: loc, locDesc: locDesc, workshop: workshop, hydro: hydro, grade: gNum || null, gradeLabel: gLabel
+    });
+    rowP.stock = roundTon(rowP.stock + stock);
+    rowP.avail = roundTon(rowP.avail + avail);
+    if (workshop) rowP.workshop = true;
+    if (hydro) rowP.hydro = true;
+    if (gLabel) rowP.gradeLabel = gLabel;
+    if (gNum) rowP.grade = gNum;
   }
 }
 
-function accumulateKeyInterInbound(rows, byMonth, inboundLocs) {
+function accumulateKeyInterInbound(rows, byMonth, inboundLocs, byDay) {
   if (!rows || rows.length < 2) return;
   const map = headerIndexMap(rows[0]);
   const iMat = pickHeaderIdx(map, ['物料编码', '物料编号']);
@@ -3791,6 +4930,12 @@ function accumulateKeyInterInbound(rows, byMonth, inboundLocs) {
     }
     const qtyTon = kgToTon(iQty >= 0 ? row[iQty] : 0);
     byMonth[month][key] = roundTon(byMonth[month][key] + qtyTon);
+    if (byDay && parts && parts.d >= 1 && parts.d <= 31) {
+      if (!byDay[month]) byDay[month] = {};
+      if (!byDay[month][key]) byDay[month][key] = {};
+      const d = parts.d;
+      byDay[month][key][d] = roundTon((byDay[month][key][d] || 0) + qtyTon);
+    }
     if (inboundLocs) {
       if (!inboundLocs[month]) inboundLocs[month] = {};
       if (!inboundLocs[month][key]) inboundLocs[month][key] = {};
@@ -3802,6 +4947,21 @@ function accumulateKeyInterInbound(rows, byMonth, inboundLocs) {
       bag[pk].stock = roundTon(bag[pk].stock + qtyTon);
     }
   }
+}
+
+function flattenKeyInterInboundByDay(byDayRaw) {
+  const out = {};
+  Object.keys(byDayRaw || {}).forEach(month => {
+    out[month] = {};
+    Object.keys(byDayRaw[month] || {}).forEach(key => {
+      const dayMap = byDayRaw[month][key] || {};
+      out[month][key] = Object.keys(dayMap).map(Number).filter(d => d >= 1 && d <= 31).sort((a, b) => a - b).map(d => ({
+        day: d,
+        qty: roundTon(dayMap[d] || 0)
+      })).filter(r => Math.abs(r.qty) > 0.00005);
+    });
+  });
+  return out;
 }
 
 function listSapExportMatches(pred, limitNewest) {
@@ -3829,15 +4989,17 @@ function collectKeyInterHistory() {
     const mm = String(rank || 0).padStart(4, '0');
     const label = mm.slice(0, 2) + '-' + mm.slice(2);
     if (!byRank[rank]) {
-      byRank[rank] = { date: label, AX0900: null, AX0903: null, AXH6401: null, MZ90330: null, phthal: null };
+      byRank[rank] = { date: label, AX0900: null, AX0903: null, AXH6401: null, MAX0900: null, MZ90330: null, phthal: null };
     }
     return byRank[rank];
   }
-  listSapExportMatches(name => /^ZHONGJT_\d/i.test(name) && !/^ZHONGJT_Z/i.test(name), 10).forEach(f => {
+  // Z300 日导：MAX0900 潮品 / AMBI / 邻苯（与当前表同源）
+  listSapExportMatches(name => /^ZHONGJT_\d/i.test(name) && !/^ZHONGJT_Z/i.test(name), 20).forEach(f => {
     const items = {};
     KEY_INTER_KEYS.forEach(k => { items[k] = emptyKeyInterBucket(); });
-    accumulateKeyInterStock(readFirstSheetRows(f.fullPath), items, { keys: ['MZ90330', 'MZ30012', 'MZ30010'] });
+    accumulateKeyInterStock(readFirstSheetRows(f.fullPath), items, { keys: ['MAX0900', 'MZ90330', 'MZ30012', 'MZ30010'] });
     const row = ensure(f.rank);
+    row.MAX0900 = items.MAX0900.stock;
     row.MZ90330 = items.MZ90330.stock;
     row.phthal = roundTon((items.MZ30012.stock || 0) + (items.MZ30010.stock || 0));
   });
@@ -3984,24 +5146,34 @@ function parseAabiDemandPlan(filePath) {
 }
 
 /** 天正 + 加氢 AABI 供应端：剩余额度 + 干/潮库存 + 剩余月加氢计划 vs 排产需求 → 缺口 */
+function resolveAabiAsOfMonth(options) {
+  options = options || {};
+  if (options.asOfMonth != null && options.asOfMonth !== '') {
+    return Math.min(12, Math.max(1, Number(options.asOfMonth) || 1));
+  }
+  // 默认扣到「上月」：当月天正计划仍留在剩余额度中，与后续月缺口不重复加
+  const currentMonth = new Date().getMonth() + 1;
+  return Math.max(1, currentMonth - 1);
+}
+
 function buildAabiSupplyGap(demandPlan, keyInterTable, options) {
   options = options || {};
   if (!demandPlan) return { loaded: false };
   const table = keyInterTable || {};
-  const asOfMonth = Number(options.asOfMonth) || 7;
+  const asOfMonth = resolveAabiAsOfMonth(options);
   const annualQuota = demandPlan.annualQuota || 2392;
   const monthPlans = options.monthPlans || KI_MONTH_PLANS;
 
-  let ytdProduced = null;
+  // 额度扣减：排产表「天正 × AABI」1..asOfMonth 计划量累计（不再使用写死的 PBC 完成量）
+  let ytdProduced = 0;
+  let ytdSource = '无天正AABI计划';
   if (demandPlan.tzProduction && demandPlan.tzProduction.monthly) {
-    ytdProduced = 0;
     for (let m = 1; m <= asOfMonth; m++) {
       ytdProduced += demandPlan.tzProduction.monthly[m] || 0;
     }
     ytdProduced = roundTon(ytdProduced);
+    ytdSource = '排产表天正AABI计划1-' + asOfMonth + '月累计';
   }
-  if (options.pbcYtdProduced != null) ytdProduced = roundTon(options.pbcYtdProduced);
-  if (ytdProduced == null) ytdProduced = 1751.784;
 
   const remainingQuota = roundTon(Math.max(0, annualQuota - ytdProduced));
   const quotaRate = annualQuota > 0 ? roundTon(ytdProduced / annualQuota * 100) : 0;
@@ -4064,6 +5236,7 @@ function buildAabiSupplyGap(demandPlan, keyInterTable, options) {
     supply: {
       annualQuota,
       ytdProduced,
+      ytdSource,
       remainingQuota,
       quotaRate,
       hydroRemainingPlan,
@@ -4121,8 +5294,9 @@ function buildKeyIntermediates(aabiFile, z300File, inboundFile, rawFallbackFile,
 
   const inboundByMonth = {};
   const inboundLocs = {};
+  const inboundByDayRaw = {};
   if (inboundFile) {
-    accumulateKeyInterInbound(readFirstSheetRows(inboundFile), inboundByMonth, inboundLocs);
+    accumulateKeyInterInbound(readFirstSheetRows(inboundFile), inboundByMonth, inboundLocs, inboundByDayRaw);
     sources.push({ role: 'inbound', fileName: path.basename(inboundFile) });
   }
   const inboundLocLists = {};
@@ -4132,6 +5306,7 @@ function buildKeyIntermediates(aabiFile, z300File, inboundFile, rawFallbackFile,
       inboundLocLists[month][key] = plantMapToList(inboundLocs[month][key]);
     });
   });
+  const inboundByDay = flattenKeyInterInboundByDay(inboundByDayRaw);
   const history = collectKeyInterHistory();
 
   const outItems = {};
@@ -4183,6 +5358,7 @@ function buildKeyIntermediates(aabiFile, z300File, inboundFile, rawFallbackFile,
     sources,
     items: outItems,
     inboundByMonth,
+    inboundByDay,
     inboundLocs: inboundLocLists,
     history,
     table,
@@ -4209,7 +5385,8 @@ const dept1RootManualFile = findLatestManualLike('制造一部', '生产中心�
 const dept2RootManualFile = findLatestManualLike('制造二部', '生产中心运营看板-制造二部', { optional: true });
 const dept1ManualSupplementFile = dept1ExceptionManualFile || dept1RootManualFile;
 const dept2ManualSupplementFile = dept2ExceptionManualFile || dept2RootManualFile;
-const invFile    = findLatest('制造一部', '26年库存报表', { allowAutoFallback: true });
+const kucunFile  = findLatestKucunExport();
+const invFileFallback = findLatest('制造一部', '26年库存报表', { allowAutoFallback: true, optional: true });
 const scFiles    = findMatchingFiles('物流', '事业部供应链各环节效率数据月看板');
 const planFile   = findLatestPreferMonthInName('生产计划', /生产计划/, { optional: true });
 const rawMaterialStockFile = findLatest('采购数据', /^原料(?!安全库存|采购计划).*\.xlsx$/i, { optional: true });
@@ -4238,9 +5415,18 @@ if (dept2ExceptionFile && isAutoLikeFileName(path.basename(dept2ExceptionFile)))
   dept2ExceptionFile = null;
 }
 
-if (!dept1File || !dept2File || !invFile || scFiles.length === 0) {
+if (!dept1File || !dept2File || scFiles.length === 0) {
   console.error('\n[ABORT] Some files not found. Check folders above.');
   process.exit(1);
+}
+if (!kucunFile && !invFileFallback) {
+  console.error('\n[ABORT] No KUCUN export or inventory report found.');
+  process.exit(1);
+}
+if (kucunFile) {
+  console.log('  库存数据源: ' + path.basename(kucunFile) + ' (SAP KUCUN 直读)');
+} else if (invFileFallback) {
+  console.log('  库存数据源: ' + path.basename(invFileFallback) + ' (回退库存报表，建议补 KUCUN 导出)');
 }
 
 console.log('');
@@ -4249,13 +5435,63 @@ const dept1  = parseProdFile(dept1File);
 const dept2  = parseProdFile(dept2File);
 harvestHistoricalMonthlyPlans(dept1, '制造一部', '生产中心运营看板', { exclude: '制造二部' });
 harvestHistoricalMonthlyPlans(dept2, '制造二部', '生产中心运营看板-制造二部');
+const todayMonth = new Date().getMonth() + 1;
+const runPlanMonthDirs = listProductionRunPlanMonthDirs();
+const latestRunPlanMonth = runPlanMonthDirs.length
+  ? Math.max.apply(null, runPlanMonthDirs.map((x) => Number(x.month) || 0))
+  : 0;
 if (dept1ManualSupplementFile && path.resolve(dept1ManualSupplementFile) !== path.resolve(dept1File)) {
-  console.log(`  制造一部: 追加手动补充 ${path.basename(dept1ManualSupplementFile)}`);
-  applyManualDeptSupplement(dept1, parseProdFile(dept1ManualSupplementFile), dept1ManualSupplementFile);
+  const manualMonth = parseMonthFromFileName(dept1ManualSupplementFile) || 0;
+  const gateMonth = Math.max(todayMonth, latestRunPlanMonth || 0);
+  // 一部当月手工表未到时，勿用上月手工看板覆盖 OA/计划（计划改由生产运行计划）
+  if (manualMonth > 0 && gateMonth > 0 && manualMonth < gateMonth) {
+    console.warn(
+      '  [WARN] 制造一部手工补充 ' + path.basename(dept1ManualSupplementFile) +
+      ' 归属' + manualMonth + '月，落后于当前' + gateMonth + '月 → 跳过 OA/计划覆盖（保留 auto；计划走生产运行计划）'
+    );
+  } else {
+    console.log(`  制造一部: OA/计划取自手工补充 ${path.basename(dept1ManualSupplementFile)}`);
+    applyManualDeptSupplement(dept1, parseProdFile(dept1ManualSupplementFile), dept1ManualSupplementFile);
+  }
+} else if (!dept1ManualSupplementFile) {
+  console.warn('  [WARN] 制造一部未找到手工补充表，OA 入库仍用 auto（手工补充才更新 OA）');
+}
+// 计划源切换快照：归档 + 当前看板「月度生产计划」（含 auto；呈现框不变，只换填充源）
+dept1.monthlyPlanManual = JSON.parse(JSON.stringify(dept1.monthlyPlan || []));
+const dept1BoardToggle = parseBoardMonthlyPlanForToggle(dept1File);
+if ((dept1BoardToggle.monthlyPlan || []).length) {
+  dept1.monthlyPlanManual = replaceMonthlyPlansByMonths(dept1.monthlyPlanManual || [], dept1BoardToggle.monthlyPlan);
+  console.log(
+    `  制造一部看板计划快照(切换用): ${dept1BoardToggle.planMonthImported}月 ${dept1BoardToggle.monthlyPlan.length} 条 ← ${dept1BoardToggle.fileName}`
+  );
+}
+// 制造一部 A/B/C：有「生产运行计划」月份时，用车间详细计划分解合并该月（支持只交部分工段）
+const dept1RunPlanApplied = applyDept1ProductionRunPlans(dept1);
+if (dept1RunPlanApplied && dept1RunPlanApplied.length) {
+  dept1RunPlanApplied.forEach((item) => {
+    console.log(`  制造一部计划分解 ← 生产运行计划 ${item.month}月: ${item.rows} 条 / ${item.ton} 吨（${item.files.length} 个文件）`);
+  });
 }
 if (dept2ManualSupplementFile && path.resolve(dept2ManualSupplementFile) !== path.resolve(dept2File)) {
-  console.log(`  制造二部: 追加手动补充 ${path.basename(dept2ManualSupplementFile)}`);
+  console.log(`  制造二部: OA/计划取自手工补充 ${path.basename(dept2ManualSupplementFile)}`);
   applyManualDeptSupplement(dept2, parseProdFile(dept2ManualSupplementFile), dept2ManualSupplementFile);
+} else if (!dept2ManualSupplementFile) {
+  console.warn('  [WARN] 制造二部未找到手工补充表，OA 入库仍用 auto（手工补充才更新 OA）');
+}
+// 二部计划源切换快照 + 运行计划目录内的运营看板（格式与一部工段分解不同）
+dept2.monthlyPlanManual = JSON.parse(JSON.stringify(dept2.monthlyPlan || []));
+const dept2BoardToggle = parseBoardMonthlyPlanForToggle(dept2File);
+if ((dept2BoardToggle.monthlyPlan || []).length) {
+  dept2.monthlyPlanManual = replaceMonthlyPlansByMonths(dept2.monthlyPlanManual || [], dept2BoardToggle.monthlyPlan);
+  console.log(
+    `  制造二部看板计划快照(切换用): ${dept2BoardToggle.planMonthImported}月 ${dept2BoardToggle.monthlyPlan.length} 条 ← ${dept2BoardToggle.fileName}`
+  );
+}
+const dept2RunPlanApplied = applyDept2BoardsFromRunPlanDirs(dept2);
+if (dept2RunPlanApplied && dept2RunPlanApplied.length) {
+  dept2RunPlanApplied.forEach((item) => {
+    console.log(`  制造二部计划 ← 生产运行计划 ${item.month}月看板: ${item.rows} 条 / ${item.ton} 吨（${item.files.join(', ')}）`);
+  });
 }
 console.log('  制造一部来源: 实际/SAP=', dept1.actualSourceFileName || dept1.fileName, '| 计划=', dept1.planSourceFileName || dept1.planFileName || '(同实际)');
 console.log('  制造二部来源: 实际/SAP=', dept2.actualSourceFileName || dept2.fileName, '| 计划=', dept2.planSourceFileName || dept2.planFileName || '(同实际)');
@@ -4264,14 +5500,19 @@ dept1.actualSourceFileName = path.basename(dept1File);
 dept1.fileName = path.basename(dept1File);
 dept2.actualSourceFileName = path.basename(dept2File);
 dept2.fileName = path.basename(dept2File);
-const inv    = parseInvFile(invFile);
+let inv = kucunFile ? parseInvFromSapExports(kucunFile) : null;
+if (!inv && invFileFallback) inv = parseInvFile(invFileFallback);
+if (!inv) {
+  console.error('\n[ABORT] Failed to parse inventory data.');
+  process.exit(1);
+}
 const materialNameMap = loadMaterialNameMap();
 const invNameHits = enrichInvWithMaterialNames(inv, materialNameMap);
 console.log('  库存品名已按对照表覆盖:', invNameHits, '项');
 const planMonth = planFile ? parseMonthFromFileName(planFile) : null;
 const deptMonth = Math.max(detectLatestMonthFromDept(dept1) || 0, detectLatestMonthFromDept(dept2) || 0) || null;
-const todayMonth = new Date().getMonth() + 1;
-const preferredCurrentMonth = Math.max(planMonth || 0, deptMonth || 0) || todayMonth;
+// 必须纳入日历月 / 运行计划月，避免 11 月已开工仍把查看月钉在上月（导致产品 SAP 整月错位）
+const preferredCurrentMonth = Math.max(todayMonth, planMonth || 0, deptMonth || 0, latestRunPlanMonth || 0);
 overlayChanliangSap(dept1, dept2, {
   currentMonth: preferredCurrentMonth,
   dept1YieldFiles: [dept1ManualSupplementFile, dept1File],
@@ -4281,6 +5522,13 @@ if (dept1.sapChanliangFileName) {
   console.log('  制造一部 SAP 直出:', dept1.sapChanliangFileName, '| 计划仍用手工:', dept1.planSourceFileName || '(同文件)');
   console.log('  制造二部 SAP 直出:', dept2.sapChanliangFileName, '| 计划仍用手工:', dept2.planSourceFileName || '(同文件)');
 }
+const xiaoshouShipFile = findLatestSapExportFile([(name) => /^XIAOSHOU_/i.test(name)]);
+const xiaoshouShipDaily = xiaoshouShipFile ? parseXiaoshouDailyShip(xiaoshouShipFile) : null;
+finalizeDailyFromSapSources(dept1, dept2, {
+  viewMonth: preferredCurrentMonth,
+  dataYear: new Date().getFullYear(),
+  shipDaily: xiaoshouShipDaily
+});
 const sc     = mergeSCFiles(scFiles, preferredCurrentMonth);
 const plan6  = planFile ? parsePlanFile(planFile, planMonth || preferredCurrentMonth) : { loaded: false, fileName: '', month: preferredCurrentMonth, plans: [] };
 const rawMaterials = buildRawMaterialData(
@@ -4289,8 +5537,16 @@ const rawMaterials = buildRawMaterialData(
   rawMaterialPlanFile,
   rawMaterialSafeStockFile
 );
+const rawMaterialHistory = collectRawMaterialProductHistory(60);
+rawMaterials.productHistory = rawMaterialHistory.productHistory || {};
+console.log(
+  '  原料库存曲线: 快照', rawMaterialHistory.snapCount,
+  '/', rawMaterialHistory.fileCount,
+  '单品', Object.keys(rawMaterials.productHistory).length
+);
 const stagnant = parseStagnantFile(stagnantFile);
-const aabiGapOptions = { asOfMonth: 7, pbcYtdProduced: 1751.784 };
+// AABI 额度：按排产表天正AABI计划累加扣减；asOfMonth 默认上月（可用 aabiGapOptions.asOfMonth 覆盖）
+const aabiGapOptions = {};
 const keyIntermediates = buildKeyIntermediates(aabiZ100File, z300InterFile, chanliangInterFile, rawMaterialStockFile, aabiZ500File, aabiDemandFile, aabiGapOptions);
 console.log('\n=== 染颜料关键中间体 ===');
 console.log('  AABI:', aabiZ100File ? path.basename(aabiZ100File) : (rawMaterialStockFile ? ('回退 ' + path.basename(rawMaterialStockFile)) : '无'));
@@ -4305,7 +5561,13 @@ if (keyIntermediates && keyIntermediates.table) {
 }
 if (keyIntermediates && keyIntermediates.aabiSupplyGap && keyIntermediates.aabiSupplyGap.loaded) {
   const g = keyIntermediates.aabiSupplyGap;
-  console.log('  AABI缺口: 额度', g.supply.remainingQuota, '+库存', g.inventory.total, '(含MAX0900', g.inventory.max0900, ')+加氢计划', g.supply.hydroRemainingPlan, 'vs 需求', g.demand.remainingTotal, '→ 缺口', g.balance.gap, 't');
+  console.log(
+    '  AABI缺口: 额度', g.supply.remainingQuota,
+    '(年度', g.supply.annualQuota, '- 已扣', g.supply.ytdProduced, '/', g.supply.ytdSource + ')',
+    '+库存', g.inventory.total, '(含MAX0900', g.inventory.max0900, ')+加氢计划', g.supply.hydroRemainingPlan,
+    'vs 需求', g.demand.remainingTotal, '→ 缺口', g.balance.gap, 't',
+    '| asOfMonth', g.asOfMonth, 'fromMonth', g.fromMonth
+  );
 }
 console.log('\n=== 库存历史快照（数量周转）===');
 const invHistory = collectInvHistorySnapshots();
@@ -4317,8 +5579,10 @@ inv.history = invHistory.map(s => ({
   stock: s.stock,
   finished: s.finished
 }));
+inv.productHistory = invHistory.productHistory || {};
 stagnant.turnover = buildQtyInventoryTurnover(invHistory, sc);
 console.log('  库存快照数:', invHistory.length,
+  '单品曲线:', Object.keys(inv.productHistory).length,
   '可算周转月数:', ((stagnant.turnover && stagnant.turnover.months) || []).length,
   '展示月:', (stagnant.turnover && stagnant.turnover.latest && stagnant.turnover.latest.label) || '-');
 if (dept1ExceptionFile) {
@@ -4336,7 +5600,8 @@ if (dept2ExceptionFile) {
 const initData = { dept1, dept2, inv, sc, plan6, rawMaterials, stagnant, keyIntermediates, materialNameMap, _builtAt: new Date().toISOString() };
 
 // Generate data.js
-const ts = new Date().toISOString().split('T')[0];
+// 带时刻，避免同一天多次 build 后浏览器仍吃旧 data.js（仅日期会刷不掉）
+const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
 const output = `// 供应链生产预警系统 — 数据文件
 // 更新方式：在应用中导入 Excel 数据后，点击"导出"下载新版本
 //           用下载的文件替换仓库中的此文件，然后 git commit + push 即可

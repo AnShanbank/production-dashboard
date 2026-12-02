@@ -102,7 +102,7 @@ function getSourceFolderConfig(targetKey){
     dept2: { sourceKey:'source:dept2', label:'制造二部 — 生产中心运营看板', prefix:'生产中心运营看板-制造二部', autoSub:true },
     dept1Exception: { sourceKey:'source:dept1Exception', label:'制造一部 — 手工补充（OA+异常）', prefix:'生产中心运营看板', exclude:'制造二部', manualOnly:true },
     dept2Exception: { sourceKey:'source:dept2Exception', label:'制造二部 — 手工补充（OA+异常）', prefix:'生产中心运营看板-制造二部', manualOnly:true },
-    inv: { sourceKey:'source:inv', label:'库存报表', prefix:'26年库存报表', autoSub:true },
+    inv: { sourceKey:'source:inv', label:'库存报表', match:/库存报表/i, autoSub:true },
     sc: { sourceKey:'source:sc', label:'供应链效率月看板', prefix:'事业部供应链各环节效率数据月看板' },
     shipSample: { sourceKey:'source:shipSample', label:'船样订单表', prefix:'船样' },
     rawStock: { sourceKey:'source:rawStock', label:'原料库存明细', match:/^(原料(?!安全库存|采购计划)|YUANLIAO_Z100).*\.xlsx$/i, excludePattern:/(原料采购计划|库存报表|安全库存)/i },
@@ -112,11 +112,24 @@ function getSourceFolderConfig(targetKey){
   return map[targetKey] || null;
 }
 async function pickBestFile(scanDirs, target){
-  function extractMMDD(name){
-    var m = (name || '').match(/(?:26)?(0[1-9]|1[0-2])([0-3][0-9])/);
-    return m ? (m[1] + m[2]) : '';
+  function extractRank(name){
+    if (typeof extractDateRankFromName === 'function') return extractDateRankFromName(name) || 0;
+    if (typeof extractDatePartsFromName === 'function') {
+      var p = extractDatePartsFromName(name);
+      return p ? (p.year * 10000 + p.month * 100 + p.day) : 0;
+    }
+    var m = String(name || '').match(/(20\d{2})[.\-_]?((0[1-9]|1[0-2]))[.\-_]?([0-3]\d)/);
+    if (m) return Number(m[1] + m[2] + m[4]);
+    m = String(name || '').match(/(?:^|[^\d])(\d{2})(0[1-9]|1[0-2])([0-3]\d)(?:[^\d]|$)/);
+    if (m) {
+      var yy = Number(m[1]);
+      var y = yy >= 70 ? 1900 + yy : 2000 + yy;
+      return y * 10000 + Number(m[2]) * 100 + Number(m[3]);
+    }
+    m = String(name || '').match(/(?:^|[^\d])(0[1-9]|1[0-2])([0-3]\d)(?:[^\d]|$)/);
+    return m ? (new Date().getFullYear() * 10000 + Number(m[1]) * 100 + Number(m[2])) : 0;
   }
-  var best = null, bestTime = 0, bestDate = '';
+  var best = null, bestTime = 0, bestRank = 0;
   for (var di = 0; di < scanDirs.length; di++) {
     var scanDir = scanDirs[di];
     if (!scanDir) continue;
@@ -129,10 +142,10 @@ async function pickBestFile(scanDirs, target){
       if (target.excludePattern && target.excludePattern.test(name)) continue;
       if (target.manualOnly && isAutoLikeFileName(name)) continue;
       var f = await handle.getFile();
-      var mmdd = extractMMDD(name);
-      if (mmdd && mmdd > bestDate) { bestDate = mmdd; best = f; bestTime = f.lastModified; continue; }
-      if (mmdd && mmdd === bestDate && f.lastModified > bestTime) { best = f; bestTime = f.lastModified; continue; }
-      if (!bestDate && f.lastModified > bestTime) { bestTime = f.lastModified; best = f; }
+      var rank = extractRank(name);
+      if (rank && rank > bestRank) { bestRank = rank; best = f; bestTime = f.lastModified; continue; }
+      if (rank && rank === bestRank && f.lastModified > bestTime) { best = f; bestTime = f.lastModified; continue; }
+      if (!bestRank && f.lastModified > bestTime) { bestTime = f.lastModified; best = f; }
     }
   }
   return best;
@@ -165,6 +178,7 @@ async function scanSingleSourceFolder(targetKey, forcePick){
     status.textContent = cfg.label + ' 未找到匹配文件';
     throw new Error('未找到匹配文件');
   }
+  beginImportBatch(1);
   processRecognizedSourceFile(targetKey, best);
   status.textContent = '已识别: ' + cfg.label + '（' + (best.name || '') + '）';
   setTimeout(function(){ status.textContent = '供应链数据已就绪'; renderImport(); }, 1200);
@@ -248,12 +262,42 @@ function applyFoundSourceFiles(found) {
   found = found || {};
   var loaded = [];
   var status = document.getElementById('fileStatus');
-  var quietUntil = Date.now() + 12000;
-  window._importQuietUntil = Math.max(Number(window._importQuietUntil) || 0, quietUntil);
+  function shouldImportManualException(file, deptKey) {
+    if (!file) return false;
+    var gate = typeof resolveManualSupplementGateMonth === 'function'
+      ? resolveManualSupplementGateMonth((store && store[deptKey]) || null)
+      : ((new Date()).getMonth() + 1);
+    var month = typeof parseMonthFromFileName === 'function' ? (parseMonthFromFileName(file.name) || 0) : 0;
+    if (month > 0 && gate > 0 && month < gate) {
+      loaded.push((deptKey === 'dept1' ? '一部' : '二部') + '手工补充已跳过(仍为' + month + '月)');
+      return false;
+    }
+    return true;
+  }
+  var importDept1Exception = !!(found.dept1Exception && shouldImportManualException(found.dept1Exception, 'dept1'));
+  var importDept2Exception = !!(found.dept2Exception && shouldImportManualException(found.dept2Exception, 'dept2'));
+  var jobCount = 0;
+  if (found.dept1) jobCount++;
+  if (found.dept2) jobCount++;
+  if (importDept1Exception) jobCount++;
+  if (importDept2Exception) jobCount++;
+  if (found.inv) jobCount++;
+  if (found.sc) jobCount++;
+  if (found.shipSample) jobCount++;
+  if (found.rawStock) jobCount++;
+  if (found.rawPlan) jobCount++;
+  if (found.rawSafeStock) jobCount++;
+  if (jobCount) beginImportBatch(jobCount);
   if (found.dept1) { processProdFile(found.dept1, 'dept1'); loaded.push('制造一部(' + (found.dept1.name||'') + ')'); }
   if (found.dept2) { processProdFile(found.dept2, 'dept2'); loaded.push('制造二部(' + (found.dept2.name||'') + ')'); }
-  if (found.dept1Exception) { processProdExceptionFile(found.dept1Exception, 'dept1'); loaded.push('一部手工补充(' + (found.dept1Exception.name||'') + ')'); }
-  if (found.dept2Exception) { processProdExceptionFile(found.dept2Exception, 'dept2'); loaded.push('二部手工补充(' + (found.dept2Exception.name||'') + ')'); }
+  if (importDept1Exception) {
+    processProdExceptionFile(found.dept1Exception, 'dept1');
+    loaded.push('一部手工补充(' + (found.dept1Exception.name||'') + ')');
+  }
+  if (importDept2Exception) {
+    processProdExceptionFile(found.dept2Exception, 'dept2');
+    loaded.push('二部手工补充(' + (found.dept2Exception.name||'') + ')');
+  }
   if (found.inv)   { processInvFile(found.inv); loaded.push('库存报表(' + (found.inv.name||'') + ')'); }
   if (found.sc)    { processSCFile(found.sc); loaded.push('供应链(' + (found.sc.name||'') + ')'); }
   if (found.shipSample) { processShipSampleFile(found.shipSample); loaded.push('船样(' + (found.shipSample.name||'') + ')'); }
@@ -304,6 +348,11 @@ async function importLatestFromServer(targetKey) {
   applyFoundSourceFiles(found);
 }
 async function autoImportFolder(forcePick) {
+  var cloud = window.__SCM_CLOUDBASE__;
+  if (cloud === true || (cloud && cloud.readOnly)) {
+    alert('云端为只读看板。请在本机导出/生成 data.js 后运行「部署云端数据」。');
+    return;
+  }
   var status = document.getElementById('fileStatus');
   if (!canUseDirectoryPicker()) {
     if (status) status.textContent = '正在从服务器扫描 1.数据源 ...';

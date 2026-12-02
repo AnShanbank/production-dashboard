@@ -45,6 +45,41 @@ function readTemplate(filePath) {
   return XLSX.readFile(filePath, { cellFormula: true, cellStyles: true });
 }
 
+/** 日更页签：优先当年精确名，否则模糊匹配「产量/发货/拼混 + 日更」 */
+function resolveDailySheetName(sheetNames, kind) {
+  const names = sheetNames || [];
+  const year = new Date().getFullYear();
+  const exact = {
+    '产量': year + '年产量（日更）',
+    '发货': year + '年发货情况（日更）',
+    '拼混': year + '年拼混单（日更）'
+  }[kind];
+  if (exact && names.indexOf(exact) >= 0) return exact;
+  const reAny = {
+    '产量': /^\d{4}年产量（日更）$/,
+    '发货': /^\d{4}年发货情况（日更）$/,
+    '拼混': /^\d{4}年拼混单（日更）$/
+  }[kind];
+  if (reAny) {
+    const hit = names.find(n => reAny.test(String(n || '')));
+    if (hit) return hit;
+  }
+  const fuzzy = {
+    '产量': n => /产量/.test(n) && /日更/.test(n),
+    '发货': n => /发货/.test(n) && /日更/.test(n),
+    '拼混': n => /拼混/.test(n) && /日更/.test(n)
+  }[kind];
+  if (!fuzzy) return null;
+  return names.find(n => fuzzy(String(n || ''))) || null;
+}
+
+function replaceDailySheet(wb, kind, sheet) {
+  const name = resolveDailySheetName(wb.SheetNames, kind);
+  if (!name) throw new Error('模板缺少日更页签: ' + kind);
+  wb.Sheets[name] = sheet;
+  return name;
+}
+
 /** Convert value to number or keep as-is for Excel serial dates */
 function toNum(v) {
   if (v === null || v === undefined || v === '') return null;
@@ -60,7 +95,7 @@ function F(formula) {
 // ── Sheet 构建函数 ────────────────────────────────────────
 
 /**
- * 2026年产量（日更）← CHANLIANG (ZPPR008 产量布局)
+ * 产量（日更）← CHANLIANG (ZPPR008 产量布局)
  * SAP 11列 → 看板 19列 (11数据 + 8公式)
  */
 function buildChanLiangSheet(rawData) {
@@ -110,7 +145,7 @@ function buildChanLiangSheet(rawData) {
 }
 
 /**
- * 2026年拼混单（日更）← PINHUN (ZPPU008)
+ * 拼混单（日更）← PINHUN (ZPPU008)
  * SAP 26列 → 看板 28列 (26数据 + 2公式)
  */
 function buildPinHunSheet(rawData) {
@@ -147,7 +182,7 @@ function buildPinHunSheet(rawData) {
 }
 
 /**
- * 2026年发货情况（日更）← XIAOSHOU (ZSDR016)
+ * 发货情况（日更）← XIAOSHOU (ZSDR016)
  * SAP 9列 → 看板 14列 (9数据 + 5公式)
  */
 function buildXiaoShouSheet(rawData) {
@@ -284,15 +319,15 @@ const tmpl1 = findLatestFile(DEPT1_DIR, '生产中心运营看板2606', '_auto')
 const wb1 = readTemplate(tmpl1);
 console.log(`  模板: ${path.basename(tmpl1)}`);
 
-// 替换数据 Sheet
-wb1.Sheets['2026年产量（日更）'] = buildChanLiangSheet(sapData.chanliang);
-console.log(`  2026年产量（日更） ← CHANLIANG (${sapData.chanliang.length - 1} 行)`);
+// 替换数据 Sheet（按模板实名，不绑死年份）
+var s1 = replaceDailySheet(wb1, '产量', buildChanLiangSheet(sapData.chanliang));
+console.log(`  ${s1} ← CHANLIANG (${sapData.chanliang.length - 1} 行)`);
 
-wb1.Sheets['2026年拼混单（日更）'] = buildPinHunSheet(sapData.pinhun);
-console.log(`  2026年拼混单（日更） ← PINHUN (${sapData.pinhun.length - 1} 行)`);
+var s2 = replaceDailySheet(wb1, '拼混', buildPinHunSheet(sapData.pinhun));
+console.log(`  ${s2} ← PINHUN (${sapData.pinhun.length - 1} 行)`);
 
-wb1.Sheets['2026年发货情况（日更）'] = buildXiaoShouSheet(sapData.xiaoshou);
-console.log(`  2026年发货情况（日更） ← XIAOSHOU (${sapData.xiaoshou.length - 1} 行)`);
+var s3 = replaceDailySheet(wb1, '发货', buildXiaoShouSheet(sapData.xiaoshou));
+console.log(`  ${s3} ← XIAOSHOU (${sapData.xiaoshou.length - 1} 行)`);
 
 wb1.Sheets['ZPPR013成品、半成品'] = buildKucunSheet(sapData.kucun);
 console.log(`  ZPPR013成品、半成品 ← KUCUN (${sapData.kucun.length - 1} 行)`);
@@ -307,9 +342,9 @@ const tmpl2 = findLatestFile(DEPT2_DIR, '生产中心运营看板-制造二部',
 const wb2 = readTemplate(tmpl2);
 console.log(`  模板: ${path.basename(tmpl2)}`);
 
-// 制造二部只有 2026年产量（日更）
-wb2.Sheets['2026年产量（日更）'] = buildChanLiangSheet(sapData.chanliang);
-console.log(`  2026年产量（日更） ← CHANLIANG (${sapData.chanliang.length - 1} 行)`);
+// 制造二部只有产量（日更）
+var s2y = replaceDailySheet(wb2, '产量', buildChanLiangSheet(sapData.chanliang));
+console.log(`  ${s2y} ← CHANLIANG (${sapData.chanliang.length - 1} 行)`);
 
 const out2 = path.join(DEPT2_DIR, '生产中心运营看板-制造二部_auto.xlsx');
 XLSX.writeFile(wb2, out2, { bookType: 'xlsx', type: 'file' });

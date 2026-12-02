@@ -39,9 +39,24 @@ function pickHeaderIdx(map, names) {
   return -1;
 }
 
+function extractDatePartsFromName(fileName) {
+  const s = String(fileName || '');
+  let m = s.match(/(20\d{2})[.\-_]?((0[1-9]|1[0-2]))[.\-_]?([0-3]\d)/);
+  if (m) return { year: Number(m[1]), month: Number(m[2]), day: Number(m[4]) };
+  m = s.match(/(?:^|[^\d])(\d{2})(0[1-9]|1[0-2])([0-3]\d)(?:[^\d]|$)/);
+  if (m) {
+    const yy = Number(m[1]);
+    return { year: yy >= 70 ? 1900 + yy : 2000 + yy, month: Number(m[2]), day: Number(m[3]) };
+  }
+  m = s.match(/(?:^|[^\d])(0[1-9]|1[0-2])([0-3]\d)(?:[^\d]|$)/);
+  if (m) {
+    return { year: new Date().getFullYear(), month: Number(m[1]), day: Number(m[2]) };
+  }
+  return null;
+}
 function extractDateRankFromName(fileName) {
-  const m = String(fileName || '').match(/(?:20)?(?:26)?(0[1-9]|1[0-2])([0-3][0-9])/);
-  return m ? Number(m[1] + m[2]) : 0;
+  const p = extractDatePartsFromName(fileName);
+  return p ? (p.year * 10000 + p.month * 100 + p.day) : 0;
 }
 
 function isChanliangYieldName(name) {
@@ -163,6 +178,7 @@ function emptyAgg() {
     monthly: {},
     daily: {},
     byProduct: {},
+    byWorkshopDaily: {},
     series: {},
     skippedTons: 0,
     skippedByStage: {},
@@ -183,6 +199,11 @@ function aggregateRows(rows, codeToSeries, options) {
     agg.rowCount += 1;
     addTons(agg.monthly, r.month, r.tons);
     addTons(agg.daily, r.serial, r.tons);
+    if (r.stage) {
+      if (!agg.byWorkshopDaily[r.month]) agg.byWorkshopDaily[r.month] = {};
+      if (!agg.byWorkshopDaily[r.month][r.stage]) agg.byWorkshopDaily[r.month][r.stage] = {};
+      addTons(agg.byWorkshopDaily[r.month][r.stage], r.serial, r.tons);
+    }
     if (r.code) {
       if (!agg.byProduct[r.month]) agg.byProduct[r.month] = {};
       const pk = r.stage + '|' + r.code;
@@ -207,6 +228,16 @@ function roundAgg(agg) {
     byProduct[m] = {};
     Object.keys(agg.byProduct[m]).forEach(k => { byProduct[m][k] = round2(agg.byProduct[m][k]); });
   });
+  const byWorkshopDaily = {};
+  Object.keys(agg.byWorkshopDaily || {}).forEach(m => {
+    byWorkshopDaily[m] = {};
+    Object.keys(agg.byWorkshopDaily[m] || {}).forEach(stage => {
+      byWorkshopDaily[m][stage] = {};
+      Object.keys(agg.byWorkshopDaily[m][stage] || {}).forEach(serial => {
+        byWorkshopDaily[m][stage][serial] = round2(agg.byWorkshopDaily[m][stage][serial]);
+      });
+    });
+  });
   const seriesInbound = Object.keys(agg.series).sort().map(series => {
     const months = [];
     let total = 0;
@@ -221,6 +252,7 @@ function roundAgg(agg) {
     monthly,
     daily,
     byProduct,
+    byWorkshopDaily,
     seriesInbound,
     rowCount: agg.rowCount,
     skippedTons: round2(agg.skippedTons || 0),
@@ -262,9 +294,136 @@ function buildDeptMetrics(rows, codeToSeries, extraSkipped) {
   all.monthly = kpi.monthly;
   all.daily = kpi.daily;
   all.seriesInbound = kpi.seriesInbound;
+  // 工段日入库保留含中间体口径（与工段卡 SAP 产品合计一致）
+  all.byWorkshopDaily = all.byWorkshopDaily;
   all.monthlyAll = roundAgg(allAgg).monthly;
   all.kpiRowCount = kpi.rowCount;
   return all;
+}
+
+function isFahuoName(name) {
+  const n = String(name || '');
+  return /^FAHUO_/i.test(n) && /\.xlsx?$/i.test(n) && !n.startsWith('~$');
+}
+
+function findLatestFahuoFile(srcDir) {
+  const dir = path.join(srcDir, 'SAP导出');
+  if (!fs.existsSync(dir)) return null;
+  const scored = [];
+  for (const name of fs.readdirSync(dir)) {
+    if (!isFahuoName(name)) continue;
+    const fullPath = path.join(dir, name);
+    scored.push({
+      name,
+      fullPath,
+      rank: extractDateRankFromName(name),
+      mtime: fs.statSync(fullPath).mtimeMs
+    });
+  }
+  scored.sort((a, b) => (b.rank - a.rank) || (b.mtime - a.mtime));
+  return scored.length ? scored[0].fullPath : null;
+}
+
+function normProductGradeNum(v) {
+  const n = parseFloat(String(v == null ? '' : v).replace(/\s+/g, ''));
+  return (isFinite(n) && n > 0) ? Math.round(n) : 0;
+}
+
+/** 1–3 合格（优等/一级/二级），≥4 不合格；0=未出等级 */
+function isPassGrade(grade) {
+  return grade >= 1 && grade <= 3;
+}
+
+function emptyGradeCell() {
+  return { tons: 0, gradedTons: 0, passTons: 0, failTons: 0, unknownTons: 0, byGrade: {} };
+}
+
+/**
+ * FAHUO 产品等级 → 按月+工段+旧物料汇总（吨）。
+ * 过账日=入库批次基准；与生产监控 SAP 入库同工段/物料对齐。
+ */
+function parseFahuoGradeByProduct(filePath) {
+  const wb = XLSX.readFile(filePath);
+  const sheet = wb.Sheets[wb.SheetNames[0]];
+  const data = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: null, raw: true });
+  const header = data[0] || [];
+  const map = headerIndexMap(header);
+  const colDate = pickHeaderIdx(map, ['凭证中的过账日期', '过账日期', '过帐日期']);
+  const colStage = pickHeaderIdx(map, ['工段']);
+  const colCode = pickHeaderIdx(map, ['旧物料号', '旧物料编号', '物料号', '物料编码']);
+  const colQty = pickHeaderIdx(map, ['以录入项单位表示的数量', '数量']);
+  const colGrade = pickHeaderIdx(map, ['产品等级']);
+  if (colDate < 0 || colStage < 0 || colQty < 0 || colGrade < 0) {
+    throw new Error('FAHUO 表头缺少过账日期/工段/数量/产品等级: ' + path.basename(filePath));
+  }
+  const byProduct = {};
+  let rowCount = 0;
+  for (let i = 1; i < data.length; i++) {
+    const row = data[i];
+    if (!row) continue;
+    const serial = toExcelSerial(row[colDate]);
+    if (!(serial > 0)) continue;
+    const month = serialMonth(serial);
+    if (!(month >= 1 && month <= 12)) continue;
+    const kg = Number(row[colQty]);
+    if (!isFinite(kg) || kg === 0) continue;
+    const stage = normalizeStage(row[colStage]);
+    const code = normalizeMaterialCode(row[colCode]);
+    if (!stage || !code) continue;
+    const tons = kg / 1000;
+    const grade = normProductGradeNum(row[colGrade]);
+    if (!byProduct[month]) byProduct[month] = {};
+    const pk = stage + '|' + code;
+    if (!byProduct[month][pk]) byProduct[month][pk] = emptyGradeCell();
+    const cell = byProduct[month][pk];
+    cell.tons += tons;
+    if (grade > 0) {
+      cell.gradedTons += tons;
+      cell.byGrade[grade] = (cell.byGrade[grade] || 0) + tons;
+      if (isPassGrade(grade)) cell.passTons += tons;
+      else cell.failTons += tons;
+    } else {
+      cell.unknownTons += tons;
+    }
+    rowCount += 1;
+  }
+  Object.keys(byProduct).forEach(m => {
+    Object.keys(byProduct[m]).forEach(pk => {
+      const c = byProduct[m][pk];
+      c.tons = round2(c.tons);
+      c.gradedTons = round2(c.gradedTons);
+      c.passTons = round2(c.passTons);
+      c.failTons = round2(c.failTons);
+      c.unknownTons = round2(c.unknownTons);
+      const rounded = {};
+      Object.keys(c.byGrade).forEach(g => { rounded[g] = round2(c.byGrade[g]); });
+      c.byGrade = rounded;
+      c.passRate = c.gradedTons > 0.00005 ? round2(c.passTons / c.gradedTons * 100) : null;
+    });
+  });
+  return { fileName: path.basename(filePath), filePath, byProduct, rowCount };
+}
+
+/** 按工段白名单把 FAHUO 等级明细拆到一部/二部 */
+function splitGradeByDeptStages(parsed, stages1, stages2) {
+  const set1 = stages1 instanceof Set ? stages1 : new Set(stages1 || []);
+  const set2 = stages2 instanceof Set ? stages2 : new Set(stages2 || []);
+  const dept1 = {};
+  const dept2 = {};
+  Object.keys((parsed && parsed.byProduct) || {}).forEach(m => {
+    Object.keys(parsed.byProduct[m] || {}).forEach(pk => {
+      const stage = String(pk.split('|')[0] || '');
+      const in1 = set1.has(stage);
+      const in2 = set2.has(stage);
+      let target = null;
+      if (in1 && !in2) target = dept1;
+      else if (in2 && !in1) target = dept2;
+      if (!target) return;
+      if (!target[m]) target[m] = {};
+      target[m][pk] = parsed.byProduct[m][pk];
+    });
+  });
+  return { dept1, dept2, fileName: parsed && parsed.fileName };
 }
 
 module.exports = {
@@ -275,5 +434,9 @@ module.exports = {
   parseChanliangFile,
   splitByDeptStages,
   buildDeptMetrics,
+  findLatestFahuoFile,
+  parseFahuoGradeByProduct,
+  splitGradeByDeptStages,
+  isPassGrade,
   round2
 };

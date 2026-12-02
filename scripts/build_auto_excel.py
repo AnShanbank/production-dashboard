@@ -46,6 +46,45 @@ def read_sap_xlsx(filepath):
     wb.close()
     return rows
 
+def resolve_daily_sheet_name(sheetnames, kind):
+    """日更页签：优先当年精确名，否则模糊匹配。"""
+    names = list(sheetnames or [])
+    year = __import__('datetime').datetime.now().year
+    exact = {
+        '产量': f'{year}年产量（日更）',
+        '发货': f'{year}年发货情况（日更）',
+        '拼混': f'{year}年拼混单（日更）',
+    }.get(kind)
+    if exact and exact in names:
+        return exact
+    import re
+    re_any = {
+        '产量': re.compile(r'^\d{4}年产量（日更）$'),
+        '发货': re.compile(r'^\d{4}年发货情况（日更）$'),
+        '拼混': re.compile(r'^\d{4}年拼混单（日更）$'),
+    }.get(kind)
+    if re_any:
+        for n in names:
+            if re_any.match(str(n or '')):
+                return n
+    fuzzy = {
+        '产量': lambda n: '产量' in n and '日更' in n,
+        '发货': lambda n: '发货' in n and '日更' in n,
+        '拼混': lambda n: '拼混' in n and '日更' in n,
+    }.get(kind)
+    if not fuzzy:
+        return None
+    for n in names:
+        if fuzzy(str(n or '')):
+            return n
+    return None
+
+def sheet_by_kind(wb, kind):
+    name = resolve_daily_sheet_name(wb.sheetnames, kind)
+    if not name:
+        raise KeyError(f'模板缺少日更页签: {kind}')
+    return wb[name], name
+
 def to_num(v):
     """转换为数字或保持原值"""
     if v is None:
@@ -60,7 +99,7 @@ def to_num(v):
 # ── Sheet 填充函数 ────────────────────────────────────
 
 def fill_chanliang(ws, raw_data):
-    """2026年产量（日更）← CHANLIANG"""
+    """产量（日更）← CHANLIANG"""
     # 删除旧数据行（保留表头第1行）
     if ws.max_row > 1:
         ws.delete_rows(2, ws.max_row - 1)
@@ -98,11 +137,11 @@ def fill_chanliang(ws, raw_data):
         ws.cell(row=r, column=18).value = f'=YEAR(B:B)'                         # R: 年
         ws.cell(row=r, column=19).value = f'=MONTH(B:B)&"月"'                   # S: 月份文本
 
-    print(f'  2026年产量（日更） ← CHANLIANG ({len(raw_data)-1} 行)')
+    print(f'  产量（日更） ← CHANLIANG ({len(raw_data)-1} 行)')
 
 
 def fill_pinhun(ws, raw_data):
-    """2026年拼混单（日更）← PINHUN"""
+    """拼混单（日更）← PINHUN"""
     if ws.max_row > 1:
         ws.delete_rows(2, ws.max_row - 1)
 
@@ -128,11 +167,11 @@ def fill_pinhun(ws, raw_data):
         # 模板里该公式可能带外部引用标记（例如 [2]分类!W:X），这里保持一致，避免映射口径变化
         ws.cell(row=r, column=28).value = f'=VLOOKUP(Q{r},[2]分类!W:X,2,FALSE)'
 
-    print(f'  2026年拼混单（日更） ← PINHUN ({len(raw_data)-1} 行)')
+    print(f'  拼混单（日更） ← PINHUN ({len(raw_data)-1} 行)')
 
 
 def fill_xiaoshou(ws, raw_data):
-    """2026年发货情况（日更）← XIAOSHOU"""
+    """发货情况（日更）← XIAOSHOU"""
     if ws.max_row > 1:
         ws.delete_rows(2, ws.max_row - 1)
 
@@ -160,7 +199,7 @@ def fill_xiaoshou(ws, raw_data):
         ws.cell(row=r, column=13).value = '=VLOOKUP(B:B,分类!AW:AX,2,FALSE)'   # M: 周期
         ws.cell(row=r, column=14).value = '=VLOOKUP(F:F,分类!AQ:AR,2,)'        # N: 库存类别
 
-    print(f'  2026年发货情况（日更） ← XIAOSHOU ({len(raw_data)-1} 行)')
+    print(f'  发货情况（日更） ← XIAOSHOU ({len(raw_data)-1} 行)')
 
 
 def fill_kucun(ws, raw_data, *, keep_template_headers=True, append_extras=True):
@@ -297,9 +336,15 @@ def main():
     print(f'  模板: {os.path.basename(tmpl1)}')
     wb1 = load_workbook(tmpl1)
 
-    fill_chanliang(wb1['2026年产量（日更）'], sap['chanliang'])
-    fill_pinhun(wb1['2026年拼混单（日更）'], sap['pinhun'])
-    fill_xiaoshou(wb1['2026年发货情况（日更）'], sap['xiaoshou'])
+    ws, nm = sheet_by_kind(wb1, '产量')
+    fill_chanliang(ws, sap['chanliang'])
+    print(f'  页签: {nm}')
+    ws, nm = sheet_by_kind(wb1, '拼混')
+    fill_pinhun(ws, sap['pinhun'])
+    print(f'  页签: {nm}')
+    ws, nm = sheet_by_kind(wb1, '发货')
+    fill_xiaoshou(ws, sap['xiaoshou'])
+    print(f'  页签: {nm}')
     fill_kucun(wb1['ZPPR013成品、半成品'], sap['kucun'])
 
     out1 = os.path.join(DEPT1_DIR, '生产中心运营看板_auto.xlsx')
@@ -313,7 +358,9 @@ def main():
     print(f'  模板: {os.path.basename(tmpl2)}')
     wb2 = load_workbook(tmpl2)
 
-    fill_chanliang(wb2['2026年产量（日更）'], sap['chanliang'])
+    ws, nm = sheet_by_kind(wb2, '产量')
+    fill_chanliang(ws, sap['chanliang'])
+    print(f'  页签: {nm}')
 
     out2 = os.path.join(DEPT2_DIR, '生产中心运营看板-制造二部_auto.xlsx')
     wb2.save(out2)

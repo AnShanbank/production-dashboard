@@ -51,16 +51,55 @@ function detectProdDataMonthFromParsed(parsed){
   }
   return currentMonth;
 }
-function parseProdWorkbookData(wb, importMode){
+/**
+ * 月度生产计划归属月：与 build-data.js inferPlanMonthFromWorkbook 对齐。
+ * 优先文件名 MMDD（如 …1018 → 10月）；勿用「生产运营」末条有数日——二部手工表日列常停在上月/更早。
+ */
+function inferPlanMonthFromWorkbook(wb, planSheetName, fileName){
+  var fromFile = typeof parseMonthFromFileName === 'function' ? parseMonthFromFileName(fileName) : null;
+  if (fromFile) return fromFile;
+  var names = (wb && wb.SheetNames) || [];
+  for (var i = 0; i < names.length; i++) {
+    var fromSheet = typeof parseMonthFromText === 'function' ? parseMonthFromText(names[i]) : null;
+    if (fromSheet) return fromSheet;
+  }
+  var progressSheet = names.find(function(s){ return s === '生产进度表'; });
+  if (progressSheet) {
+    var progressRows = XLSX.utils.sheet_to_json(wb.Sheets[progressSheet], { header: 1, defval: null, raw: true });
+    var maxScan = Math.min((progressRows || []).length, 3);
+    for (var ri = 0; ri < maxScan; ri++) {
+      var row = progressRows[ri] || [];
+      for (var ci = 0; ci < Math.min(row.length, 8); ci++) {
+        var fromCell = typeof parseMonthFromText === 'function' ? parseMonthFromText(row[ci]) : null;
+        if (fromCell) return fromCell;
+      }
+    }
+  }
+  if (planSheetName) {
+    var planRows = XLSX.utils.sheet_to_json(wb.Sheets[planSheetName], { header: 1, defval: null, raw: true });
+    var maxPlan = Math.min((planRows || []).length, 12);
+    for (var pri = 0; pri < maxPlan; pri++) {
+      var prow = planRows[pri] || [];
+      for (var pci = 0; pci < Math.min(prow.length, 40); pci++) {
+        var fromPlan = typeof parseMonthFromText === 'function' ? parseMonthFromText(prow[pci]) : null;
+        if (fromPlan) return fromPlan;
+      }
+    }
+  }
+  return null;
+}
+function parseProdWorkbookData(wb, importMode, fileName){
   var parsed = buildEmptyDeptData();
   function computeRawDailyMap(workbook) {
     var dailyMap = {};
     function addToMap(date, key, qty) {
-      if (typeof date !== 'number' || date < 46000 || date > 50000) return;
+      if (typeof date !== 'number' || date < 40000 || date > 60000) return;
       if (!dailyMap[date]) dailyMap[date] = { sapIn: 0, ship: 0 };
       dailyMap[date][key] += qty;
     }
-    var clName = workbook.SheetNames.find(function(s) { return s === '2026年产量（日更）'; });
+    var clName = (typeof resolveDailySheetName === 'function')
+      ? resolveDailySheetName(workbook.SheetNames, '产量')
+      : workbook.SheetNames.find(function(s) { return /产量/.test(String(s||'')) && /日更/.test(String(s||'')); });
     if (clName) {
       var clData = XLSX.utils.sheet_to_json(workbook.Sheets[clName], { header: 1, defval: null });
       for (var r = 1; r < clData.length; r++) {
@@ -69,7 +108,9 @@ function parseProdWorkbookData(wb, importMode){
         addToMap(row[1], 'sapIn', Number(row[5]) || 0);
       }
     }
-    var fhName = workbook.SheetNames.find(function(s) { return s === '2026年发货情况（日更）'; });
+    var fhName = (typeof resolveDailySheetName === 'function')
+      ? resolveDailySheetName(workbook.SheetNames, '发货')
+      : workbook.SheetNames.find(function(s) { return /发货/.test(String(s||'')) && /日更/.test(String(s||'')); });
     if (fhName) {
       var fhData = XLSX.utils.sheet_to_json(workbook.Sheets[fhName], { header: 1, defval: null });
       for (var r2 = 1; r2 < fhData.length; r2++) {
@@ -376,7 +417,9 @@ function parseProdWorkbookData(wb, importMode){
   var planSheet = getPlanSheetName(wb);
   if (planSheet) {
     var planRows = XLSX.utils.sheet_to_json(wb.Sheets[planSheet], {header: 1, defval: null});
-    var planMonth = detectProdDataMonthFromParsed(parsed);
+    // 手工/auto 看板：文件名日期优先；生产运营末条常滞后，不能决定计划归属月
+    var planMonth = inferPlanMonthFromWorkbook(wb, planSheet, fileName)
+      || detectProdDataMonthFromParsed(parsed);
     var newPlans = parseMonthlyPlanRows(planRows, planMonth);
     if (jdSheet) {
       var progressRows = XLSX.utils.sheet_to_json(wb.Sheets[jdSheet], {header: 1, defval: null});
@@ -473,6 +516,23 @@ function applyParsedProdData(targetStore, parsed, fileName, options){
     targetStore.fileName = fileName;
     targetStore.actualSourceFileName = fileName;
     targetStore.actualSourceUpdatedAt = nowIso;
+    // 日表实际入库为空时，用进度表工段 OA 回填当月 monthly.actual（与 build-data 一致）
+    try {
+      var wsOaFill = (targetStore.workshops || []).reduce(function(s, w){ return s + (Number(w && w.actual) || 0); }, 0);
+      if (wsOaFill > 0.0001 && (targetStore.monthly || []).length) {
+        var fillMon = 0;
+        (targetStore.daily || []).forEach(function(d){
+          if ((Number(d.sapIn) || 0) <= 0 && (Number(d.actualIn) || 0) <= 0) return;
+          var mon = (typeof serialToMonth === 'function') ? serialToMonth(d.date) : 0;
+          if (mon >= 1 && mon <= 12) fillMon = mon;
+        });
+        if (!fillMon) fillMon = (typeof currentMonth === 'number' && currentMonth) ? currentMonth : (new Date().getMonth() + 1);
+        var mRow = targetStore.monthly[fillMon - 1];
+        if (mRow && !(Number(mRow.actual) > 0.0001)) {
+          mRow.actual = Math.round(wsOaFill * 100) / 100;
+        }
+      }
+    } catch (eFillOa) {}
     try {
       var dyeSum = (targetStore.monthly || []).reduce(function(s, m){ return s + (Number(m && m.dye) || 0); }, 0);
       var sapInSum = (targetStore.daily || []).reduce(function(s, d){ return s + (Number(d && d.sapIn) || 0); }, 0);
@@ -528,7 +588,7 @@ function processProdExceptionFile(file, target) {
       } catch(reasonErr) {
         console.warn('未读取到异常原因列，继续仅补充 OA/工段数据:', reasonErr);
       }
-      var parsedDept = parseProdWorkbookData(wb, importMode);
+      var parsedDept = parseProdWorkbookData(wb, importMode, file && file.name);
       var overrides = parsed.overrides || {};
       var overrideKeys = Object.keys(overrides);
       // 手工版即使没有完整生产进度表，也必须读取月度生产计划
@@ -537,13 +597,26 @@ function processProdExceptionFile(file, target) {
       if (!hasSupplementData && !parsed.nonEmptyReasonCount) {
         throw new Error('未识别到可补充的 OA/工段/月度计划数据，也未识别到异常备注');
       }
-      if (!targetStore.loaded || targetStore._empty) {
+      var gateMonth = typeof resolveManualSupplementGateMonth === 'function'
+        ? resolveManualSupplementGateMonth(targetStore)
+        : ((new Date()).getMonth() + 1);
+      var manualMonth = typeof resolveManualSupplementMonth === 'function'
+        ? resolveManualSupplementMonth(parsedDept, file && file.name)
+        : (parsedDept.planMonthImported || 0);
+      var staleManual = typeof isStaleManualDeptSupplement === 'function'
+        && isStaleManualDeptSupplement(parsedDept, file && file.name, gateMonth);
+      var skippedStale = false;
+      if (staleManual) {
+        // 与 build-data 一致：上月手工表只可挂异常备注，不得覆盖当月 OA/计划
+        skippedStale = true;
+      } else if (!targetStore.loaded || targetStore._empty) {
         applyParsedProdData(targetStore, parsedDept, file.name, { sourceType: 'both' });
         targetStore.planSourceFileName = file.name;
         targetStore.planSourceUpdatedAt = new Date().toISOString();
         targetStore.planFileName = file.name + '（手工补充）';
+        targetStore.planSourceKind = 'manual_board';
       } else if (hasSupplementData) {
-        applyManualDeptSupplement(targetStore, parsedDept, file.name);
+        applyManualDeptSupplement(targetStore, parsedDept, file.name, { gateMonth: gateMonth });
         normalizeDeptMonthlyPlans(targetStore);
         enrichDeptWorkshopDetails(targetStore);
       } else if (hasPlanOnly) {
@@ -554,19 +627,34 @@ function processProdExceptionFile(file, target) {
       targetStore.exceptionUpdatedAt = new Date().toISOString();
       applyDeptExceptionOverrides(targetStore);
       saveStore({ publish: true }); showView(activeView); updateSavedBadge();
-      importAlert(
-        deptName + '手工表导入成功！\n' +
-        '月度计划：' + ((parsedDept.monthlyPlan || []).length) + ' 条\n' +
-        'OA/工段补充：' + ((parsedDept.workshops || []).length) + ' 个工段\n' +
-        '异常列非空记录：' + parsed.nonEmptyReasonCount + ' 条\n' +
-        '覆盖工段：' + overrideKeys.length + ' 个\n' +
-        '口径：计划←手工补充；SAP←auto（不被覆盖）'
-      );
+      if (skippedStale) {
+        importAlert(
+          deptName + '手工表已跳过 OA/计划覆盖\n' +
+          '文件：' + (file && file.name ? file.name : '') + '\n' +
+          '归属' + (manualMonth || '-') + '月，落后于当前' + gateMonth + '月\n' +
+          '异常备注仍已挂上（' + overrideKeys.length + ' 个工段）\n' +
+          '请放入当月手工补充看板后再刷新；计划继续用生产运行计划/已有当月计划'
+        );
+      } else {
+        importAlert(
+          deptName + '手工表导入成功！\n' +
+          '文件：' + (file && file.name ? file.name : '') + '\n' +
+          '计划归属月：' + (parsedDept.planMonthImported || '-') + '月\n' +
+          '月度计划：' + ((parsedDept.monthlyPlan || []).length) + ' 条\n' +
+          'OA/工段补充：' + ((parsedDept.workshops || []).length) + ' 个工段\n' +
+          '异常列非空记录：' + parsed.nonEmptyReasonCount + ' 条\n' +
+          '覆盖工段：' + overrideKeys.length + ' 个\n' +
+          '口径：OA入库←手工补充；计划←手工补充；SAP←auto（不被覆盖）'
+        );
+      }
     } catch(err) {
       importAlert('手工补充（OA+异常）导入失败: ' + err.message);
       console.error(err);
+    } finally {
+      finishImportJob();
     }
   };
+  reader.onerror = function() { finishImportJob(); };
   reader.readAsArrayBuffer(file);
 }
 function handleFileInp(idx, e) {
@@ -593,14 +681,16 @@ function processProdFile(file, target) {
       var wb = XLSX.read(e.target.result, {type: 'array'});
       var targetStore = target === 'dept1' ? store.dept1 : store.dept2;
       var importMode = (store.settings && store.settings.prodImportMode) ? store.settings.prodImportMode : 'summary';
-      var parsed = parseProdWorkbookData(wb, importMode);
+      var parsed = parseProdWorkbookData(wb, importMode, file && file.name);
       // auto/主看板：写入实际与SAP；若尚无手工计划则同时写入计划
       applyParsedProdData(targetStore, parsed, file.name, { sourceType: 'actual' });
       var deptName = target === 'dept1' ? '制造一部' : '制造二部';
       importAlert(deptName + '数据导入成功！\n产量：' + (targetStore.monthly||[]).length + '个月\n工段：' + (targetStore.workshops||[]).length + '个\n产品库存：' + (targetStore.inventory||[]).length + '项\n实际来源：' + (targetStore.actualSourceFileName||file.name));
       saveStore({ publish: true }); showView(activeView); updateSavedBadge();
     } catch(err) { importAlert('解析失败: ' + err.message); console.error(err); }
+    finally { finishImportJob(); }
   };
+  reader.onerror = function() { finishImportJob(); };
   reader.readAsArrayBuffer(file);
 }
 
@@ -781,7 +871,9 @@ function processInvFile(file) {
       importAlert('库存报表导入成功！\n汇总：' + Object.keys(summary).length + '项\n染颜料产品：' + dyeProducts.length + '项\n中间体产品：' + interProducts.length + '项\n总计产品：' + store.inv.products.length + '项' + (deepN ? ('\n结构深挖：' + deepN + ' 项') : ''));
       saveStore({ publish: true }); showView(activeView); updateSavedBadge();
     } catch(err) { importAlert('解析失败: ' + err.message); console.error(err); }
+    finally { finishImportJob(); }
   };
+  reader.onerror = function() { finishImportJob(); };
   reader.readAsArrayBuffer(file);
 }
 
@@ -1025,10 +1117,15 @@ function enrichInvDeepFromWorkbook(wb, inv){
       deep.tianjin=p.tianjin||0;
     }
     if(!(deep.anshan>0) && (p.finished>0)) deep.anshan=p.finished;
-    if(p.stock!=null && !isNaN(Number(p.stock)) && (Number(p.stock)!==0 || !(deep.totalStock>0))){
-      deep.totalStock=roundTon(p.stock);
-    }else if(!(deep.totalStock>0)){
+    if(!(deep.totalStock>0)){
       deep.totalStock=roundTon((deep.anshan||0)+(deep.powder||0)+(deep.semiTotal||0)+(deep.warehouse||0)+(deep.consign||0));
+    }
+    if(deep.totalStock>0){
+      p.stock=roundTon(deep.totalStock);
+      p.warnTotal=p.stock;
+    }else if(p.stock>0){
+      deep.totalStock=roundTon(p.stock);
+      p.warnTotal=p.stock;
     }
     p.deep=deep; deepCount++;
     sumKeys.forEach(function(k){ deepSummary[k]=roundTon(deepSummary[k]+(deep[k]||0)); });
@@ -1075,17 +1172,27 @@ function processSCFile(file){
           '一部生产入库':'半成品入库','二部生产入库':'半成品入库',
           '库存数据':'库存数据'
         };
-        const monthSheets=['1月看板','2月看板','3月看板','4月看板','5月看板','6月看板','7月看板','8月看板','9月看板','10月看板','11月看板','12月看板'];
+        // 兼容「11月看版.」笔误；优先可见的带点 2026 稿
+        function findScMonthSheet(monthNum){
+          var names=workbook.SheetNames||[];
+          var reDot=new RegExp('^'+monthNum+'月看[板版]\\.?\u0024');
+          var rePlain=new RegExp('^'+monthNum+'月看[板版]\u0024');
+          var norm=function(s){ return String(s||'').trim(); };
+          var sheet=names.find(function(s){ return /\.$/.test(norm(s)) && reDot.test(norm(s)) && isVisibleSheet(s); });
+          if(!sheet) sheet=names.find(function(s){ return reDot.test(norm(s)) && isVisibleSheet(s); });
+          if(!sheet) sheet=names.find(function(s){ return rePlain.test(norm(s)) && isVisibleSheet(s); });
+          if(!sheet) sheet=names.find(function(s){ return /\.$/.test(norm(s)) && reDot.test(norm(s)); });
+          if(!sheet) sheet=names.find(function(s){ return reDot.test(norm(s)) || rePlain.test(norm(s)); });
+          return sheet||null;
+        }
         const allMonths=[];
-        for(let mi=0;mi<monthSheets.length;mi++){
-          const monthName=monthSheets[mi];
+        for(let mi=0;mi<12;mi++){
           const monthNum=mi+1;
-          let sheet=workbook.SheetNames.find(function(s){ return s===monthName+'.' && isVisibleSheet(s); });
-          if(!sheet) sheet=workbook.SheetNames.find(function(s){ return s===monthName && isVisibleSheet(s); });
+          let sheet=findScMonthSheet(monthNum);
           if(!sheet) continue;
           const data=XLSX.utils.sheet_to_json(workbook.Sheets[sheet],{header:1,defval:null});
           if(!data||data.length<2) continue;
-          const daysInMonth=new Date(2026,monthNum,0).getDate();
+          const daysInMonth=new Date(new Date().getFullYear(),monthNum,0).getDate();
           const row0=data[0]||[];
           let numDailyCols=0;
           for(let j=2;j<row0.length;j++){
@@ -1219,7 +1326,9 @@ function processSCFile(file){
       importAlert('供应链效率看板导入成功！当前月份：'+store.sc.current.month+'月\n指标数：'+mks.length+'\n'+info);
       saveStore({ publish: true }); showView(activeView); updateSavedBadge();
     }catch(err){importAlert('解析失败: '+err.message);console.error(err);}
+    finally { finishImportJob(); }
   };
+  reader.onerror = function() { finishImportJob(); };
   reader.readAsArrayBuffer(file);
 }
 
@@ -1246,6 +1355,8 @@ function processShipSampleFile(file){
       importAlert('船样数据导入成功！\n产品数：'+((store.shipSample.summary&&store.shipSample.summary.totalProducts)||0)+'项\n订单数：'+((store.shipSample.summary&&store.shipSample.summary.totalOrders)||0)+'条\n超周期订单：'+((store.shipSample.summary&&store.shipSample.summary.overdueOrders)||0)+'条');
       saveStore({ publish: true }); showView(activeView); updateSavedBadge();
     }catch(err){ importAlert('解析失败: '+err.message); console.error(err); }
+    finally { finishImportJob(); }
   };
+  reader.onerror = function() { finishImportJob(); };
   reader.readAsArrayBuffer(file);
 }
