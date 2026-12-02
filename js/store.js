@@ -23,6 +23,9 @@ function rawMaterialsNeedsConstraintRefresh(localRaw, initRaw){
   // 本地仍是旧「无约束」结构：缺 constraintMatched / monitorLgorts
   var sample=(localRaw.items&&localRaw.items[0])||null;
   if(initSafe>0 && sample && typeof sample.constraintMatched==='undefined' && !(localRaw.monitorLgorts&&localRaw.monitorLgorts.length)) return true;
+  // 库位明细（含产品等级）本地缺失时同步
+  var initSample=(initRaw.items&&initRaw.items[0])||null;
+  if(initSample && Array.isArray(initSample.locDetails) && sample && !Array.isArray(sample.locDetails)) return true;
   // 新月度采购跟进（Sheet1 需求/采购计划）本地缺失时同步
   var initFollow=initRaw.followByMonth||{};
   var localFollow=localRaw.followByMonth||{};
@@ -40,11 +43,41 @@ function ensureRawMaterialsFromInitial(target){
   if(!target) return false;
   var pristine=getPristineInitialData();
   var initRaw=pristine && pristine.rawMaterials;
-  if(!rawMaterialsNeedsConstraintRefresh(target.rawMaterials, initRaw)) return false;
-  target.rawMaterials=cloneRawMaterials(initRaw);
+  if(!initRaw || !initRaw.loaded) return false;
+  var refreshed=false;
+  if(rawMaterialsNeedsConstraintRefresh(target.rawMaterials, initRaw)){
+    target.rawMaterials=cloneRawMaterials(initRaw);
+    refreshed=true;
+  }
+  var cur=target.rawMaterials || {};
+  // 原料库存曲线：始终跟 data.js（localStorage 旧包可能没有）
+  if(initRaw.productHistory && Object.keys(initRaw.productHistory).length){
+    cur.productHistory=cloneData(initRaw.productHistory);
+  }
+  return refreshed;
+}
+function ensureInvFromInitial(target){
+  if(!target) return false;
+  var pristine=getPristineInitialData();
+  var initInv=pristine && pristine.inv;
+  if(!initInv || initInv._empty) return false;
+  var cur=target.inv || {};
+  var curCount=(cur.dyeProducts||[]).length + (cur.interProducts||[]).length + (cur.products||[]).length;
+  if(cur.loaded && curCount > 0){
+    // 单品库存曲线：始终跟 data.js（localStorage 旧包可能没有）
+    if(initInv.productHistory && Object.keys(initInv.productHistory).length){
+      cur.productHistory = cloneData(initInv.productHistory);
+    }
+    if((!cur.history || !cur.history.length) && initInv.history && initInv.history.length){
+      cur.history = cloneData(initInv.history);
+    }
+    return false;
+  }
+  target.inv=cloneData(initInv);
   return true;
 }
-var STORE_SCHEMA_VERSION = '20260813_prod_merge_v4';
+// 升版会换 localStorage key，旧缓存自动失效（运行计划接入后避免「刷新仍月计划=0」）
+var STORE_SCHEMA_VERSION = '20261106_daily_from_sap_v1';
 var STORE_KEY = ((typeof IS_AUTO_MODE !== 'undefined' && IS_AUTO_MODE) ? 'scm_store_auto' : 'scm_store') + '_' + STORE_SCHEMA_VERSION;
 var _sharedStorePushTimer = null;
 var _sharedStoreSyncing = false;
@@ -90,7 +123,8 @@ function applySharedStoreInPlace(remote) {
     if (pristine.materialNameMap) store.materialNameMap = pristine.materialNameMap;
     if (pristine.keyIntermediates) store.keyIntermediates = pristine.keyIntermediates;
     ensureRawMaterialsFromInitial(store);
-    store._prodLogicVersion = Math.max(Number(store._prodLogicVersion) || 0, 7);
+    ensureInvFromInitial(store);
+    store._prodLogicVersion = Math.max(Number(store._prodLogicVersion) || 0, 12);
   }
   if (typeof enrichInvProductsWithMaterialNames === 'function' && store.inv) {
     enrichInvProductsWithMaterialNames(store.inv);
@@ -133,6 +167,19 @@ async function syncFromSharedStore() {
   if (_sharedStoreSyncing) return 'busy';
   _sharedStoreSyncing = true;
   try {
+    var metaRes = await fetch('/api/shared-store?meta=1', { cache: 'no-store' });
+    if (!metaRes.ok) return 'http-' + metaRes.status;
+    var meta = await metaRes.json();
+    var remotePubHint = meta && meta.publishedAt || '';
+    var localPubHint = store && store._publishedAt || '';
+    if (remotePubHint && localPubHint && remotePubHint === localPubHint) return 'same';
+    if (!meta || !meta.hasStore) {
+      if (isLocalDevHost() && store && store.dept1 && store.sc) {
+        var okBoot = await publishSharedStore();
+        return okBoot ? 'bootstrapped' : 'bootstrap-failed';
+      }
+      return 'empty';
+    }
     var res = await fetch('/api/shared-store', { cache: 'no-store' });
     if (!res.ok) return 'http-' + res.status;
     var data = await res.json();
@@ -147,10 +194,8 @@ async function syncFromSharedStore() {
         return 'pushed-newer-local';
       }
       if (applySharedStoreInPlace(remote)) {
-        // 拉下来后已用 data.js 对齐生产计划，回写共享，避免局域网继续下发缺 301/185 的旧包
-        if (isLocalDevHost()) {
-          try { await publishSharedStore(); } catch (ePub) {}
-        }
+        // 拉下来后已用 data.js 对齐生产计划；回写共享，避免局域网继续下发上月手工计划
+        try { await publishSharedStore(); } catch (ePub) {}
         return 'pulled';
       }
       return 'apply-failed';
@@ -289,9 +334,36 @@ function enrichDeptWorkshopDetails(dept){
   });
 }
 function deptSourceFileRank(dept){
-  var name = String((dept && dept.fileName) || '');
-  var m = name.match(/(?:20)?(?:26)?(0[1-9]|1[0-2])([0-3][0-9])/);
-  return m ? Number(m[1] + m[2]) : 0;
+  // 取计划/实际/主文件名中最大 MMDD，避免只看 auto 文件名导致手工计划更新不刷新
+  var names = [
+    (dept && dept.planSourceFileName) || '',
+    (dept && dept.manualSupplementFileName) || '',
+    (dept && dept.actualSourceFileName) || '',
+    (dept && dept.fileName) || ''
+  ];
+  var best = 0;
+  names.forEach(function(name){
+    var rank = typeof extractDateRankFromName === 'function'
+      ? extractDateRankFromName(name)
+      : (function(){
+          if (typeof extractDatePartsFromName === 'function') {
+            var p = extractDatePartsFromName(name);
+            return p ? (p.year * 10000 + p.month * 100 + p.day) : 0;
+          }
+          var m = String(name || '').match(/(20\d{2})[.\-_]?((0[1-9]|1[0-2]))[.\-_]?([0-3]\d)/);
+          if (m) return Number(m[1] + m[2] + m[4]);
+          m = String(name || '').match(/(?:^|[^\d])(\d{2})(0[1-9]|1[0-2])([0-3]\d)(?:[^\d]|$)/);
+          if (m) {
+            var yy = Number(m[1]);
+            var y = yy >= 70 ? 1900 + yy : 2000 + yy;
+            return y * 10000 + Number(m[2]) * 100 + Number(m[3]);
+          }
+          m = String(name || '').match(/(?:^|[^\d])(0[1-9]|1[0-2])([0-3]\d)(?:[^\d]|$)/);
+          return m ? (new Date().getFullYear() * 10000 + Number(m[1]) * 100 + Number(m[2])) : 0;
+        })();
+    if (rank > best) best = rank;
+  });
+  return best;
 }
 function shouldRefreshDeptProductionFromInitial(savedDept, initialDept){
   if(!hasMeaningfulDeptProductionData(initialDept)) return false;
@@ -364,7 +436,14 @@ function applyDeptProductionFromInitial(savedDept, initialDept){
     workshops: cloneData(initialDept.workshops || []),
     regions: cloneData(initialDept.regions || []),
     monthlyPlan: mergedPlans,
+    monthlyPlanManual: cloneData(initialDept.monthlyPlanManual || savedDept.monthlyPlanManual || []),
+    monthlyPlanRun: cloneData(initialDept.monthlyPlanRun || savedDept.monthlyPlanRun || []),
     seriesInbound: cloneData(initialDept.seriesInbound || savedDept.seriesInbound || []),
+    workshopDailyInbound: cloneData(initialDept.workshopDailyInbound || savedDept.workshopDailyInbound || {}),
+    sapProductByMonth: cloneData(initialDept.sapProductByMonth || savedDept.sapProductByMonth || {}),
+    prodGradeByMonth: cloneData(initialDept.prodGradeByMonth || savedDept.prodGradeByMonth || {}),
+    prodGradeFileName: initialDept.prodGradeFileName || savedDept.prodGradeFileName || '',
+    inventory: cloneData(initialDept.inventory || savedDept.inventory || []),
     efficiency: cloneData(initialDept.efficiency || {}),
     planMonthImported: planMonth || initialDept.planMonthImported,
     fileName: initialDept.fileName || savedDept.fileName,
@@ -372,6 +451,7 @@ function applyDeptProductionFromInitial(savedDept, initialDept){
     actualSourceUpdatedAt: initialDept.actualSourceUpdatedAt || savedDept.actualSourceUpdatedAt,
     planSourceFileName: initialDept.planSourceFileName || savedDept.planSourceFileName,
     planSourceUpdatedAt: initialDept.planSourceUpdatedAt || savedDept.planSourceUpdatedAt,
+    planSourceKind: initialDept.planSourceKind || savedDept.planSourceKind,
     planFileName: initialDept.planFileName || savedDept.planFileName,
     manualSupplementFileName: initialDept.manualSupplementFileName || savedDept.manualSupplementFileName,
     sapChanliangFileName: initialDept.sapChanliangFileName || savedDept.sapChanliangFileName,
@@ -393,8 +473,28 @@ function repairDeptProductionFromInitial(savedDept, initialDept){
   if((initialDept.monthlyPlan||[]).length){
     savedDept.monthlyPlan = mergeMonthlyPlanHistory(savedDept.monthlyPlan || [], initialDept.monthlyPlan || [], initialDept.planMonthImported);
   }
+  if((initialDept.monthlyPlanManual||[]).length){
+    savedDept.monthlyPlanManual = cloneData(initialDept.monthlyPlanManual);
+  }
+  if((initialDept.monthlyPlanRun||[]).length){
+    savedDept.monthlyPlanRun = cloneData(initialDept.monthlyPlanRun);
+  }
+  if(initialDept.planSourceKind) savedDept.planSourceKind = initialDept.planSourceKind;
   if((initialDept.seriesInbound||[]).length){
     savedDept.seriesInbound = cloneData(initialDept.seriesInbound);
+  }
+  if(initialDept.workshopDailyInbound && Object.keys(initialDept.workshopDailyInbound).length){
+    savedDept.workshopDailyInbound = cloneData(initialDept.workshopDailyInbound);
+  }
+  if(initialDept.sapProductByMonth && Object.keys(initialDept.sapProductByMonth).length){
+    savedDept.sapProductByMonth = cloneData(initialDept.sapProductByMonth);
+  }
+  if(initialDept.prodGradeByMonth && Object.keys(initialDept.prodGradeByMonth).length){
+    savedDept.prodGradeByMonth = cloneData(initialDept.prodGradeByMonth);
+  }
+  if(initialDept.prodGradeFileName) savedDept.prodGradeFileName = initialDept.prodGradeFileName;
+  if((initialDept.inventory||[]).length && !(savedDept.inventory||[]).length){
+    savedDept.inventory = cloneData(initialDept.inventory);
   }
   if(initialDept.actualSourceFileName) savedDept.actualSourceFileName = initialDept.actualSourceFileName;
   if(initialDept.planSourceFileName) savedDept.planSourceFileName = initialDept.planSourceFileName;
@@ -464,7 +564,7 @@ function loadStore() {
       var lsVer=d._builtAt||'';
       var dataJsNewer = !!(jsVer && jsVer>lsVer);
       // 生产监控并集逻辑版本：升版时强制用 data.js 对齐产量/计划/工段
-      var PROD_LOGIC_VERSION = 10;
+      var PROD_LOGIC_VERSION = 13; // 13: FAHUO 几级品/品质构成挂生产监控
       var logicNewer = (Number(d._prodLogicVersion) || 0) < PROD_LOGIC_VERSION;
       // data.js 更新时不再整包丢弃 localStorage：产量跟 data.js 刷新，月计划按月合并保留历史
       if((dataJsNewer || logicNewer) && window.INITIAL_DATA){
@@ -515,6 +615,7 @@ function loadStore() {
       if(window.INITIAL_DATA && window.INITIAL_DATA.shipSample && window.INITIAL_DATA.shipSample.loaded && !d.shipSample) return null;
       if(window.INITIAL_DATA && window.INITIAL_DATA.rawMaterials && window.INITIAL_DATA.rawMaterials.loaded && !d.rawMaterials) return null;
       ensureRawMaterialsFromInitial(d);
+      ensureInvFromInitial(d);
       if(window.INITIAL_DATA && window.INITIAL_DATA.stagnant && window.INITIAL_DATA.stagnant.loaded && !d.stagnant) return null;
       if(window.INITIAL_DATA && window.INITIAL_DATA.keyIntermediates){
         d.keyIntermediates = window.INITIAL_DATA.keyIntermediates;
@@ -706,6 +807,7 @@ const store = loadStore()
       sources: [],
       items: {},
       inboundByMonth: {},
+      inboundByDay: {},
       inboundLocs: {},
       history: [],
       table: {},
@@ -719,8 +821,12 @@ if(window.INITIAL_DATA && window.INITIAL_DATA.materialNameMap){
   store.materialNameMap = window.INITIAL_DATA.materialNameMap;
 }
 window.store = store;
-// 强制保存一次，确保新的 categories/details 写入 localStorage，覆盖旧数据
-saveStore();
+// 延迟写入 localStorage，避免首屏被 JSON.stringify 大对象卡住
+(function scheduleBootSaveStore(){
+  var run = function(){ saveStore(); };
+  if (typeof requestIdleCallback === 'function') requestIdleCallback(run, { timeout: 4000 });
+  else setTimeout(run, 800);
+})();
 
 if (!store.settings) store.settings = {};
 if (!store.settings.prodImportMode) store.settings.prodImportMode = 'summary';
@@ -1042,10 +1148,18 @@ function buildMergedWorkshopProducts(deptData, month){
     });
     if(!list.length) return [];
     var hint = normalizePlanWorkshopKey(workshopHint);
-    // 进度表给出明确工段时，只允许回填同「产品×工段」计划行。
-    // 禁止跨工段折叠（如 MPY0120@306 进度不得并入计划里的 MPY0120@301）。
+    // 进度表给出明确工段时：先同工段，再合并工段（301↔301302、601↔601602）。
+    // 仍禁止把多工段并存的同编码计划折叠（如 MPY0120@306 与 @301 同时有计划时）。
     if(hint && !isUnassignedWorkshopId(hint)){
-      return list.filter(function(r){ return normalizePlanWorkshopKey(r.workshop) === hint; });
+      var exact = list.filter(function(r){ return normalizePlanWorkshopKey(r.workshop) === hint; });
+      if(exact.length) return exact;
+      if(typeof workshopsPlanCompatible === 'function'){
+        var compat = list.filter(function(r){ return workshopsPlanCompatible(r.workshop, hint); });
+        if(compat.length) return compat;
+      }
+      // 运行计划仅有一条该编码计划时，允许跨工段回填（402↔403、603↔306 等过账差异）
+      if(list.length === 1) return list;
+      return [];
     }
     return list;
   }
@@ -1074,7 +1188,11 @@ function buildMergedWorkshopProducts(deptData, month){
     var rawCode = String(p && p.code != null ? p.code : '').trim();
     var codeNorm = normalizePlanCode(rawCode);
     if(!codeNorm) return;
-    var wid = normalizeWorkshopId(p && p.workshop) || UNASSIGNED_WORKSHOP_ID;
+    var rawWs = normalizeWorkshopId(p && p.workshop);
+    // 运行计划合并工段归一：301/302、601、602 → 301302 / 601602
+    var wid = (typeof normalizeMergedPlanWorkshopId === 'function'
+      ? normalizeMergedPlanWorkshopId(rawWs)
+      : rawWs) || UNASSIGNED_WORKSHOP_ID;
     var row = ensureProduct({
       code: rawCode,
       codeNorm: codeNorm,
@@ -1094,15 +1212,67 @@ function buildMergedWorkshopProducts(deptData, month){
   });
 
   // 2) auto 生产进度表产品（并集；即使 SAP/OA 为 0 也保留编码）
+  //    有 CHANLIANG 全月明细时，产品 SAP 按查看月取 sapProductByMonth，禁止沿用进度表里写死的「查看月」存量
+  var sapByMonthMap = (deptData && deptData.sapProductByMonth) || {};
+  var chanliangMonthMap = sapByMonthMap[targetMonth] || sapByMonthMap[String(targetMonth)] || null;
+  var useChanliangProductSap = !!(chanliangMonthMap && typeof chanliangMonthMap === 'object');
+  function lookupChanliangProductSap(workshop, code){
+    if(!useChanliangProductSap) return null;
+    var codeNorm = normalizePlanCode(code);
+    if(!codeNorm) return 0;
+    var wid = normalizeWorkshopId(workshop);
+    var keys = [];
+    function pushKey(ws){
+      var variants = (typeof workshopIdKeyVariants === 'function')
+        ? workshopIdKeyVariants(ws)
+        : [normalizeWorkshopId(ws)].filter(Boolean);
+      variants.forEach(function(w){
+        var k = w + '|' + codeNorm;
+        if(keys.indexOf(k) < 0) keys.push(k);
+      });
+    }
+    pushKey(wid);
+    if(typeof normalizeMergedPlanWorkshopId === 'function'){
+      var group = normalizeMergedPlanWorkshopId(wid);
+      if(group) pushKey(group);
+      if(group && typeof MERGED_PLAN_WORKSHOP_GROUPS !== 'undefined' && MERGED_PLAN_WORKSHOP_GROUPS[group]){
+        (MERGED_PLAN_WORKSHOP_GROUPS[group] || []).forEach(pushKey);
+      }
+    }
+    for(var i = 0; i < keys.length; i++){
+      if(Object.prototype.hasOwnProperty.call(chanliangMonthMap, keys[i])){
+        return Number(chanliangMonthMap[keys[i]]) || 0;
+      }
+    }
+    return null; // 未命中（与 0 吨命中区分，避免占坑导致 CHANLIANG 回填被跳过）
+  }
   var progressInbound = [];
+  var chanliangConsumed = {};
   (deptData && deptData.workshops || []).forEach(function(w){
     var wid = normalizeWorkshopId(w && w.id);
     var zone = String(w && w.zone || '').trim();
     (w && w.products || []).forEach(function(p){
       var code = String(p && p.code != null ? p.code : '').trim();
       if(!code) return;
-      var sap = Number(p && p.sap) || 0;
+      var sapFromCl = lookupChanliangProductSap(wid, code);
+      var sap = useChanliangProductSap
+        ? (sapFromCl == null ? 0 : (Number(sapFromCl) || 0))
+        : (Number(p && p.sap) || 0);
       var actual = Number(p && p.actual) || 0;
+      if(useChanliangProductSap && sapFromCl != null){
+        var codeNorm = normalizePlanCode(code);
+        chanliangConsumed[wid + '|' + codeNorm] = true;
+        if(typeof normalizeMergedPlanWorkshopId === 'function'){
+          var g = normalizeMergedPlanWorkshopId(wid);
+          if(g) chanliangConsumed[g + '|' + codeNorm] = true;
+        }
+        // 同步占住 002/2 等变体，避免后续 CHANLIANG 循环重复加
+        if(typeof workshopIdKeyVariants === 'function'){
+          workshopIdKeyVariants(wid).forEach(function(v){
+            chanliangConsumed[v + '|' + codeNorm] = true;
+          });
+        }
+      }
       if(Math.abs(sap) > 0.0001) sapCodeSeen[normalizePlanCode(code)] = true;
       if(Math.abs(actual) > 0.0001) actualCodeSeen[normalizePlanCode(code)] = true;
       progressInbound.push({
@@ -1112,10 +1282,35 @@ function buildMergedWorkshopProducts(deptData, month){
         zone: zone,
         sap: sap,
         actual: actual,
-        fromProgress: true
+        fromProgress: true,
+        sapFromChanliang: useChanliangProductSap
       });
     });
   });
+  // CHANLIANG 当月有量、但进度表无该编码的产品：补进并集
+  if(useChanliangProductSap){
+    Object.keys(chanliangMonthMap).forEach(function(key){
+      var sap = Number(chanliangMonthMap[key]) || 0;
+      if(Math.abs(sap) < 0.0001) return;
+      if(chanliangConsumed[key]) return;
+      var parts = String(key).split('|');
+      var wid = normalizeWorkshopId(parts[0]);
+      var code = String(parts[1] || '').trim();
+      if(!wid || !code) return;
+      chanliangConsumed[key] = true;
+      sapCodeSeen[normalizePlanCode(code)] = true;
+      progressInbound.push({
+        code: code,
+        workshop: wid,
+        category: '',
+        zone: '',
+        sap: sap,
+        actual: 0,
+        fromProgress: false,
+        sapFromChanliang: true
+      });
+    });
+  }
 
   // 3) 产品级 SAP / OA：先按「产品×工段」回填计划框架；无同工段计划行则新建进度产品
   //    （必须在系列 SAP 之前，否则 185 等系列会找不到 301 上的进度产品）
@@ -1123,11 +1318,12 @@ function buildMergedWorkshopProducts(deptData, month){
   function upsertProgressProduct(item){
     var codeNorm = normalizePlanCode(item.code);
     if(!codeNorm) return null;
-    if(fillIntoPlanFrame(item.code, item.workshop, item.category, item.sap, item.actual)){
+    var inboundWs = resolvePhysicalWorkshopId(item.workshop);
+    if(fillIntoPlanFrame(item.code, inboundWs, item.category, item.sap, item.actual)){
       if(Math.abs(Number(item.sap) || 0) > 0.0001){
         markSeriesCoveredByProductSap(item.category, item.code);
       }
-      return findPlanTargets(codeNorm, item.workshop)[0] || null;
+      return findPlanTargets(codeNorm, inboundWs)[0] || null;
     }
     var resolved = resolveProductWorkshop({
       code: item.code,
@@ -1137,10 +1333,10 @@ function buildMergedWorkshopProducts(deptData, month){
       deptData: deptData,
       month: targetMonth
     });
-    var wid = item.workshop || resolved.workshop || UNASSIGNED_WORKSHOP_ID;
+    var wid = inboundWs || resolvePhysicalWorkshopId(resolved.workshop) || UNASSIGNED_WORKSHOP_ID;
     if(isUnassignedWorkshopId(wid)) wid = UNASSIGNED_WORKSHOP_ID;
-    // 进度表自带工段时优先用显式工段（避免历史月计划把 185 指到 306）
-    if(item.workshop && !isUnassignedWorkshopId(item.workshop)) wid = normalizeWorkshopId(item.workshop);
+    // 进度表自带工段时优先用显式工段（502 虚拟库归并到 501）
+    if(item.workshop && !isUnassignedWorkshopId(item.workshop)) wid = resolvePhysicalWorkshopId(item.workshop);
     var row = ensureProduct({
       code: String(item.code || '').trim() || codeNorm,
       codeNorm: codeNorm,
@@ -1224,10 +1420,10 @@ function buildMergedWorkshopProducts(deptData, month){
     progressInbound.forEach(function(p){
       if(progressWs) return;
       if(normalizeProductSeriesKey(p.category) === seriesKey && p.workshop){
-        progressWs = normalizeWorkshopId(p.workshop);
+        progressWs = resolvePhysicalWorkshopId(p.workshop);
       }
     });
-    var wid = progressWs || resolved.workshop || UNASSIGNED_WORKSHOP_ID;
+    var wid = progressWs || resolvePhysicalWorkshopId(resolved.workshop) || UNASSIGNED_WORKSHOP_ID;
     if(isUnassignedWorkshopId(wid)) wid = UNASSIGNED_WORKSHOP_ID;
     var created = ensureProduct({
       code: series,
@@ -1254,6 +1450,8 @@ function buildMergedWorkshopProducts(deptData, month){
       actualCodeSeen[p.codeNorm] = true;
     }
     delete p._planCompleted;
+    p.category = enrichProdCategoryLabel(p.code, p.category);
+    p.productName = (typeof lookupMaterialProductName === 'function' ? lookupMaterialProductName(p.code) : '') || '';
     p.unassigned = isUnassignedWorkshopId(p.workshop);
     if(p.unassigned) p.workshop = UNASSIGNED_WORKSHOP_ID;
     // deviation 优先 sap - planned（禁止用 OA 顶替 SAP）
@@ -1323,16 +1521,322 @@ function buildMergedWorkshopProducts(deptData, month){
 
   return products;
 }
+
+/** 生产产品类别回填：进度表空/未分类时，用对照品名或编码，避免卡片只显示「未分类」 */
+function enrichProdCategoryLabel(code, category){
+  var cat = String(category == null ? '' : category).trim();
+  if(cat && cat !== '未分类') return cat;
+  var name = (typeof lookupMaterialProductName === 'function') ? lookupMaterialProductName(code) : '';
+  if(name) return name;
+  var codeNorm = normalizePlanCode(code);
+  if(codeNorm) return codeNorm;
+  return cat || '未分类';
+}
+
+/**
+ * 生产监控统一呈现框（原模式）：
+ * - 骨架 = 进度表全部产品编码（含 0 量）∪ CHANLIANG 当月有量 ∪ 本轮计划识别到的编码
+ * - 工段保持物理入库号（301/302，不折叠成 301302 卡片）
+ * - SAP 优先 CHANLIANG 查看月
+ * - 计划量按 activeProdPlanSource 填充：run=运行计划 / manual=手工看板计划
+ */
+function buildInboundWorkshopProducts(deptData, month){
+  var targetMonth = Number(month) || 0;
+  var productMap = {};
+  var planCutoffDay = resolveMonthlyPlanCutoffDay(targetMonth, deptData);
+  var sapByMonthMap = (deptData && deptData.sapProductByMonth) || {};
+  var chanliangMonthMap = sapByMonthMap[targetMonth] || sapByMonthMap[String(targetMonth)] || null;
+  var useChanliangProductSap = !!(chanliangMonthMap && typeof chanliangMonthMap === 'object');
+
+  function productKey(workshop, code){
+    return targetMonth + '|' + normalizeWorkshopId(workshop) + '|' + normalizePlanCode(code);
+  }
+  function lookupChanliangProductSap(workshop, code){
+    if(!useChanliangProductSap) return null;
+    var codeNorm = normalizePlanCode(code);
+    if(!codeNorm) return 0;
+    var wid = normalizeWorkshopId(workshop);
+    var keys = [];
+    function pushKey(ws){
+      var variants = (typeof workshopIdKeyVariants === 'function')
+        ? workshopIdKeyVariants(ws)
+        : [normalizeWorkshopId(ws)].filter(Boolean);
+      variants.forEach(function(w){
+        var k = w + '|' + codeNorm;
+        if(keys.indexOf(k) < 0) keys.push(k);
+      });
+    }
+    pushKey(wid);
+    // 虚拟库反查：物理 501 也要能命中 CHANLIANG 的 502|编码
+    if(typeof VIRTUAL_TO_PHYSICAL_WORKSHOP !== 'undefined'){
+      Object.keys(VIRTUAL_TO_PHYSICAL_WORKSHOP).forEach(function(virt){
+        if(VIRTUAL_TO_PHYSICAL_WORKSHOP[virt] === wid) pushKey(virt);
+      });
+    }
+    if(typeof normalizeMergedPlanWorkshopId === 'function'){
+      var group = normalizeMergedPlanWorkshopId(wid);
+      if(group && group !== wid) pushKey(group);
+      if(group && typeof MERGED_PLAN_WORKSHOP_GROUPS !== 'undefined' && MERGED_PLAN_WORKSHOP_GROUPS[group]){
+        (MERGED_PLAN_WORKSHOP_GROUPS[group] || []).forEach(pushKey);
+      }
+    }
+    for(var i = 0; i < keys.length; i++){
+      if(Object.prototype.hasOwnProperty.call(chanliangMonthMap, keys[i])){
+        return Number(chanliangMonthMap[keys[i]]) || 0;
+      }
+    }
+    return null; // 未命中（与 0 吨命中区分，避免占坑导致 CHANLIANG 回填被跳过）
+  }
+  function ensureProduct(opts){
+    var rawCode = String(opts && opts.code != null ? opts.code : '').trim();
+    var codeNorm = normalizePlanCode(rawCode || (opts && opts.codeNorm) || '');
+    if(!codeNorm) return null;
+    var wid = resolvePhysicalWorkshopId(opts && opts.workshop) || UNASSIGNED_WORKSHOP_ID;
+    if(isUnassignedWorkshopId(wid)) wid = UNASSIGNED_WORKSHOP_ID;
+    var key = productKey(wid, codeNorm);
+    if(!productMap[key]){
+      productMap[key] = {
+        code: rawCode || codeNorm,
+        codeNorm: codeNorm,
+        workshop: wid,
+        category: enrichProdCategoryLabel(rawCode || codeNorm, (opts && opts.category) || ''),
+        productName: (typeof lookupMaterialProductName === 'function' ? lookupMaterialProductName(rawCode || codeNorm) : '') || '',
+        zone: String((opts && opts.zone) || '未分区').trim() || '未分区',
+        planned: 0,
+        monthPlan: 0,
+        actual: 0,
+        sap: 0,
+        deviation: 0,
+        status: '',
+        matchedBy: (opts && opts.matchedBy) || 'inbound',
+        unassigned: isUnassignedWorkshopId(wid),
+        inPlanFrame: false,
+        fromProgress: !!(opts && opts.fromProgress),
+        caliber: 'inbound'
+      };
+    }
+    var row = productMap[key];
+    if(opts && opts.category){
+      row.category = enrichProdCategoryLabel(row.code, opts.category);
+    } else if(!row.category || row.category === '未分类'){
+      row.category = enrichProdCategoryLabel(row.code, row.category);
+    }
+    if(opts && opts.zone && (!row.zone || row.zone === '未分区')){
+      row.zone = String(opts.zone).trim();
+    }
+    if(opts && opts.fromProgress) row.fromProgress = true;
+    if(opts && opts.matchedBy && !row.matchedBy) row.matchedBy = opts.matchedBy;
+    return row;
+  }
+
+  var chanliangConsumed = {};
+  (deptData && deptData.workshops || []).forEach(function(w){
+    var wid = resolvePhysicalWorkshopId(w && w.id);
+    var zone = String(w && w.zone || '').trim();
+    (w && w.products || []).forEach(function(p){
+      var code = String(p && p.code != null ? p.code : '').trim();
+      if(!code) return;
+      var codeNorm = normalizePlanCode(code);
+      var consumeKey = wid + '|' + codeNorm;
+      var sapFromCl = lookupChanliangProductSap(wid, code);
+      var actual = Number(p && p.actual) || 0;
+      var row = ensureProduct({
+        code: code,
+        workshop: wid,
+        category: p && p.category,
+        zone: zone,
+        matchedBy: 'progress',
+        fromProgress: true
+      });
+      if(!row) return;
+      // 虚拟库并入物理库后，同一编码可能从 501+502 各扫一次：SAP 只写入一次
+      if(useChanliangProductSap){
+        if(sapFromCl != null && !chanliangConsumed[consumeKey]){
+          row.sap = round2(Number(sapFromCl) || 0);
+          chanliangConsumed[consumeKey] = true;
+          if(typeof workshopIdKeyVariants === 'function'){
+            workshopIdKeyVariants(wid).forEach(function(v){
+              chanliangConsumed[v + '|' + codeNorm] = true;
+            });
+          }
+        }
+      } else {
+        row.sap = round2((Number(row.sap) || 0) + (Number(p && p.sap) || 0));
+      }
+      row.actual = round2((Number(row.actual) || 0) + actual);
+    });
+  });
+
+  if(useChanliangProductSap){
+    Object.keys(chanliangMonthMap).forEach(function(key){
+      var sap = Number(chanliangMonthMap[key]) || 0;
+      if(Math.abs(sap) < 0.0001) return;
+      var parts = String(key).split('|');
+      var wid = resolvePhysicalWorkshopId(parts[0]);
+      var code = String(parts[1] || '').trim();
+      if(!wid || !code) return;
+      var codeNorm = normalizePlanCode(code);
+      if(chanliangConsumed[wid + '|' + codeNorm] || chanliangConsumed[key]) return;
+      // 跳过合并工段键（301302|xxx），避免与物理键重复；物理键优先
+      if(typeof MERGED_PLAN_WORKSHOP_GROUPS !== 'undefined' && MERGED_PLAN_WORKSHOP_GROUPS[normalizeWorkshopId(parts[0])]){
+        return;
+      }
+      chanliangConsumed[wid + '|' + codeNorm] = true;
+      var row = ensureProduct({
+        code: code,
+        workshop: wid,
+        category: '',
+        zone: '',
+        matchedBy: 'chanliang',
+        fromProgress: false
+      });
+      if(row) row.sap = round2((Number(row.sap) || 0) + sap);
+    });
+  }
+
+  function pickPhysicalWorkshopForPlan(planWs, codeNorm, category){
+    var planWid = normalizeWorkshopId(planWs);
+    var groupId = (typeof normalizeMergedPlanWorkshopId === 'function')
+      ? normalizeMergedPlanWorkshopId(planWid) : planWid;
+    var members = (typeof MERGED_PLAN_WORKSHOP_GROUPS !== 'undefined' && MERGED_PLAN_WORKSHOP_GROUPS[groupId])
+      ? MERGED_PLAN_WORKSHOP_GROUPS[groupId].slice()
+      : null;
+    var candidates = members && members.length ? members : [resolvePhysicalWorkshopId(planWid) || planWid];
+    var existing = [];
+    candidates.forEach(function(m){
+      var k = productKey(m, codeNorm);
+      if(productMap[k]) existing.push(productMap[k]);
+    });
+    if(existing.length){
+      var withSap = existing.filter(function(r){ return Math.abs(Number(r.sap) || 0) > 0.0001; });
+      return (withSap[0] || existing[0]).workshop;
+    }
+    var catKey = normalizeProductSeriesKey(category);
+    if(catKey && members && members.length){
+      for(var i = 0; i < members.length; i++){
+        var hasCat = Object.keys(productMap).some(function(k){
+          var r = productMap[k];
+          return r.workshop === members[i] && normalizeProductSeriesKey(r.category) === catKey;
+        });
+        if(hasCat) return members[i];
+      }
+    }
+    return resolvePhysicalWorkshopId(candidates[0]) || candidates[0] || UNASSIGNED_WORKSHOP_ID;
+  }
+
+  // 把选定计划源识别到的量填进原框；原框没有的编码则追加进对应物理工段
+  var planSource = (typeof activeProdPlanSource !== 'undefined' ? activeProdPlanSource : 'run');
+  var planRows = (typeof getDeptPlanRowsBySource === 'function')
+    ? getDeptPlanRowsBySource(deptData, targetMonth, planSource)
+    : ((deptData && deptData.monthlyPlan) || []).filter(function(p){
+      return planRowMatchesViewMonth(p, deptData, targetMonth);
+    });
+  planRows.forEach(function(p){
+    var rawCode = String(p && p.code != null ? p.code : '').trim();
+    var codeNorm = normalizePlanCode(rawCode);
+    if(!codeNorm) return;
+    var planWs = normalizeWorkshopId(p && p.workshop);
+    var planTon = resolveMonthlyPlanDecomposedTon(p, planCutoffDay);
+    var monthPlan = Number(p && p.monthPlan) || 0;
+    var cat = (p && (p.category || p.category1)) || '';
+    var hits = [];
+    Object.keys(productMap).forEach(function(k){
+      var row = productMap[k];
+      if(row.codeNorm !== codeNorm) return;
+      if(typeof workshopsPlanCompatible === 'function'
+        ? workshopsPlanCompatible(planWs, row.workshop)
+        : normalizeWorkshopId(row.workshop) === planWs){
+        hits.push(row);
+      }
+    });
+    // 计划工段与 SAP 过账工段不一致（如 306 计划文件 / 603 入库）：同编码仅一处有 SAP 时，计划划到该工段
+    if(!hits.length){
+      var withSap = [];
+      Object.keys(productMap).forEach(function(k){
+        var row = productMap[k];
+        if(row.codeNorm === codeNorm && Math.abs(Number(row.sap) || 0) > 0.0001) withSap.push(row);
+      });
+      if(withSap.length === 1) hits = withSap;
+    }
+    if(!hits.length){
+      var wid = pickPhysicalWorkshopForPlan(planWs, codeNorm, cat);
+      var created = ensureProduct({
+        code: rawCode,
+        workshop: wid,
+        category: cat,
+        zone: (p && p.area) || '',
+        matchedBy: planSource === 'manual' ? 'manual-plan' : 'run-plan',
+        fromProgress: false
+      });
+      if(created) hits = [created];
+    }
+    if(!hits.length) return;
+    if(hits.length > 1){
+      var withSap = hits.filter(function(r){ return Math.abs(Number(r.sap) || 0) > 0.0001; });
+      hits = withSap.length ? [withSap[0]] : [hits[0]];
+    }
+    hits.forEach(function(row){
+      row.planned = round2((Number(row.planned) || 0) + planTon);
+      row.monthPlan = round2((Number(row.monthPlan) || 0) + monthPlan);
+      if(cat) row.category = enrichProdCategoryLabel(row.code, cat);
+      if(!row.matchedBy || row.matchedBy === 'progress' || row.matchedBy === 'chanliang'){
+        row.matchedBy = planSource === 'manual' ? 'manual-plan' : 'run-plan';
+      }
+    });
+  });
+
+  var products = Object.keys(productMap).map(function(k){ return productMap[k]; });
+  products.forEach(function(p){
+    p.category = enrichProdCategoryLabel(p.code, p.category);
+    p.unassigned = isUnassignedWorkshopId(p.workshop);
+    if(p.unassigned) p.workshop = UNASSIGNED_WORKSHOP_ID;
+    p.deviation = round2((Number(p.sap) || 0) - (Number(p.planned) || 0));
+    if((Number(p.planned) || 0) > 0 && Math.abs(Number(p.sap) || 0) < 0.0001){
+      p.status = '有计划无入库';
+    } else if(Math.abs(Number(p.sap) || 0) > 0.0001 && (Number(p.planned) || 0) <= 0){
+      p.status = '有入库无计划';
+    } else {
+      p.status = '';
+    }
+  });
+  // 原框：进度表有编码即保留；另保留有量 / 本轮计划追加行
+  products = products.filter(function(p){
+    return !!p.fromProgress
+      || Math.abs(Number(p.sap) || 0) > 0.0001
+      || Math.abs(Number(p.actual) || 0) > 0.0001
+      || Math.abs(Number(p.planned) || 0) > 0.0001;
+  });
+
+  try {
+    if(typeof window !== 'undefined'){
+      window._lastProdInboundDebug = {
+        month: targetMonth,
+        planSource: planSource,
+        planRowCount: planRows.length,
+        productCount: products.length,
+        workshopCount: Object.keys(products.reduce(function(acc, p){
+          acc[p.workshop] = 1; return acc;
+        }, {})).length,
+        sapTotal: round2(products.reduce(function(s, p){ return s + (Number(p.sap) || 0); }, 0)),
+        planTotal: round2(products.reduce(function(s, p){ return s + (Number(p.planned) || 0); }, 0))
+      };
+      console.debug('[生产监控-产品框]', window._lastProdInboundDebug);
+    }
+  } catch (eInb) {}
+
+  return products;
+}
 function aggregateWorkshopsFromProducts(deptData, month, deptKey, products){
   var workshopMap = {};
   var fallbackMeta = {};
   (deptData && deptData.workshops || []).forEach(function(w){
-    var wid = normalizeWorkshopId(w && w.id);
+    var wid = resolvePhysicalWorkshopId(w && w.id);
     if(!wid) return;
-    fallbackMeta[wid] = w;
+    if(!fallbackMeta[wid]) fallbackMeta[wid] = w;
+    else if(!fallbackMeta[wid].reason && w.reason) fallbackMeta[wid].reason = w.reason;
   });
   (products || []).forEach(function(p){
-    var wid = normalizeWorkshopId(p && p.workshop) || UNASSIGNED_WORKSHOP_ID;
+    var wid = resolvePhysicalWorkshopId(p && p.workshop) || UNASSIGNED_WORKSHOP_ID;
     if(isUnassignedWorkshopId(wid)) wid = UNASSIGNED_WORKSHOP_ID;
     if(!workshopMap[wid]){
       var base = fallbackMeta[wid] || {};
@@ -1350,13 +1854,17 @@ function aggregateWorkshopsFromProducts(deptData, month, deptKey, products){
         deviationRate: 0,
         reason: String(base.reason || '').trim(),
         dept: deptKey,
-        unassigned: isUnassignedWorkshopId(wid)
+        unassigned: isUnassignedWorkshopId(wid),
+        sapDaily: typeof getWorkshopSapDailySeries === 'function'
+          ? getWorkshopSapDailySeries(deptData, wid, month)
+          : []
       };
     }
     var w = workshopMap[wid];
     w.products.push({
       code: p.code,
       category: p.category,
+      productName: p.productName || '',
       planned: round2(Number(p.planned) || 0),
       monthPlan: round2(Number(p.monthPlan) || 0),
       actual: round2(Number(p.actual) || 0),
@@ -1364,7 +1872,77 @@ function aggregateWorkshopsFromProducts(deptData, month, deptKey, products){
       deviation: round2(Number(p.deviation) || 0),
       status: p.status || '',
       matchedBy: p.matchedBy || '',
-      unassigned: !!p.unassigned
+      unassigned: !!p.unassigned,
+      grade: null
+    });
+  });
+  // 品质构成（几级品合格率）：FAHUO 按月+工段+旧物料（1–3合格 / ≥4不合格）
+  function resolveProdGradeMonthMap(dept, mon){
+    var src = dept || {};
+    var map = src.prodGradeByMonth || {};
+    var hit = map[String(mon)] || map[mon] || null;
+    if(hit && typeof hit === 'object' && Object.keys(hit).length) return hit;
+    // localStorage 旧仓缺字段时回退 data.js
+    var initialRoot = (typeof getPristineInitialData === 'function')
+      ? getPristineInitialData()
+      : (window.INITIAL_DATA || null);
+    var dk = deptKey || (src === (store && store.dept2) ? 'dept2' : 'dept1');
+    if(!dk && store){
+      if(src === store.dept2) dk = 'dept2';
+      else if(src === store.dept1) dk = 'dept1';
+    }
+    var initDept = (initialRoot && dk && initialRoot[dk]) || null;
+    var initMap = (initDept && initDept.prodGradeByMonth) || {};
+    return initMap[String(mon)] || initMap[mon] || {};
+  }
+  function resolveProdGradeFileName(dept){
+    if(dept && dept.prodGradeFileName) return dept.prodGradeFileName;
+    var initialRoot = (typeof getPristineInitialData === 'function')
+      ? getPristineInitialData()
+      : (window.INITIAL_DATA || null);
+    var dk = deptKey || 'dept1';
+    return (initialRoot && initialRoot[dk] && initialRoot[dk].prodGradeFileName) || '';
+  }
+  var gradeMonthMap = resolveProdGradeMonthMap(deptData, month) || {};
+  var gradeFileName = resolveProdGradeFileName(deptData);
+  function lookupProdGrade(wid, code){
+    var codeKey = (typeof normalizePlanCode === 'function')
+      ? normalizePlanCode(code)
+      : String(code || '').trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
+    if(!codeKey) return null;
+    var variants = (typeof workshopIdKeyVariants === 'function')
+      ? workshopIdKeyVariants(wid)
+      : [String(wid || '')];
+    // FAHUO normalizeStage 会把纯数字工段补成 3 位
+    var extra = [];
+    variants.forEach(function(v){
+      if(/^\d+$/.test(v)){
+        var pad = String(parseInt(v, 10)).padStart(3, '0');
+        if(extra.indexOf(pad) < 0) extra.push(pad);
+      }
+    });
+    var ids = variants.concat(extra);
+    for(var i = 0; i < ids.length; i++){
+      var hit = gradeMonthMap[ids[i] + '|' + codeKey];
+      if(hit) return hit;
+    }
+    return null;
+  }
+  Object.keys(workshopMap).forEach(function(wid){
+    var w = workshopMap[wid];
+    w.products.forEach(function(p){
+      var g = lookupProdGrade(wid, p.code);
+      if(g){
+        p.grade = {
+          tons: Number(g.tons) || 0,
+          gradedTons: Number(g.gradedTons) || 0,
+          passTons: Number(g.passTons) || 0,
+          failTons: Number(g.failTons) || 0,
+          unknownTons: Number(g.unknownTons) || 0,
+          byGrade: g.byGrade || {},
+          passRate: g.passRate != null ? Number(g.passRate) : null
+        };
+      }
     });
   });
   Object.keys(workshopMap).forEach(function(wid){
@@ -1372,24 +1950,55 @@ function aggregateWorkshopsFromProducts(deptData, month, deptKey, products){
     var catMap = {};
     w.products.forEach(function(p){
       var cat = String(p.category || '未分类').trim() || '未分类';
-      if(!catMap[cat]) catMap[cat] = { category: cat, planned: 0, actual: 0, sap: 0, deviation: 0 };
+      if(!catMap[cat]) catMap[cat] = { category: cat, planned: 0, actual: 0, sap: 0, sapOnPlan: 0, actualOnPlan: 0, deviation: 0, gradePassTons: 0, gradeFailTons: 0, gradeGradedTons: 0, gradeUnknownTons: 0 };
       catMap[cat].planned += Number(p.planned) || 0;
       catMap[cat].actual += Number(p.actual) || 0;
       catMap[cat].sap += Number(p.sap) || 0;
+      if((Number(p.planned) || 0) > 0.0001){
+        catMap[cat].sapOnPlan += Number(p.sap) || 0;
+        catMap[cat].actualOnPlan += Number(p.actual) || 0;
+      }
+      if(p.grade){
+        catMap[cat].gradePassTons += Number(p.grade.passTons) || 0;
+        catMap[cat].gradeFailTons += Number(p.grade.failTons) || 0;
+        catMap[cat].gradeGradedTons += Number(p.grade.gradedTons) || 0;
+        catMap[cat].gradeUnknownTons += Number(p.grade.unknownTons) || 0;
+      }
     });
     w.details = Object.values(catMap).map(function(d){
       d.planned = round2(d.planned);
       d.actual = round2(d.actual);
       d.sap = round2(d.sap);
-      d.deviation = round2(d.sap - d.planned);
+      d.sapOnPlan = round2(d.sapOnPlan);
+      d.actualOnPlan = round2(d.actualOnPlan);
+      d.offPlanSap = round2(d.sap - d.sapOnPlan);
+      var rated = d.planned > 0.0001 ? d.sapOnPlan : d.sap;
+      d.deviation = round2(rated - d.planned);
+      d.gradePassTons = round2(d.gradePassTons);
+      d.gradeFailTons = round2(d.gradeFailTons);
+      d.gradeGradedTons = round2(d.gradeGradedTons);
+      d.gradeUnknownTons = round2(d.gradeUnknownTons);
+      d.gradePassRate = d.gradeGradedTons > 0.00005 ? round2(d.gradePassTons / d.gradeGradedTons * 100) : null;
       return d;
     });
     w.planned = round2(w.products.reduce(function(s,p){ return s + (Number(p.planned) || 0); }, 0));
     w.actual = round2(w.products.reduce(function(s,p){ return s + (Number(p.actual) || 0); }, 0));
     // 工段 SAP 必须等于产品 SAP 合计，禁止用工段级回退破坏等式
     w.sap = round2(w.products.reduce(function(s,p){ return s + (Number(p.sap) || 0); }, 0));
-    w.deviation = round2(w.sap - w.planned);
+    // 达成率 / 偏差只计有计划的产品；无计划入库留在明细里，不进分子
+    var onPlanProducts = w.products.filter(function(p){ return (Number(p.planned) || 0) > 0.0001; });
+    w.sapOnPlan = round2(onPlanProducts.reduce(function(s,p){ return s + (Number(p.sap) || 0); }, 0));
+    w.actualOnPlan = round2(onPlanProducts.reduce(function(s,p){ return s + (Number(p.actual) || 0); }, 0));
+    w.offPlanSap = round2(w.sap - w.sapOnPlan);
+    w.offPlanActual = round2(w.actual - w.actualOnPlan);
+    w.deviation = round2(w.sapOnPlan - w.planned);
     w.deviationRate = w.planned > 0 ? round2(w.deviation / w.planned * 100) : 0;
+    w.gradePassTons = round2(w.products.reduce(function(s,p){ return s + ((p.grade && Number(p.grade.passTons)) || 0); }, 0));
+    w.gradeFailTons = round2(w.products.reduce(function(s,p){ return s + ((p.grade && Number(p.grade.failTons)) || 0); }, 0));
+    w.gradeGradedTons = round2(w.products.reduce(function(s,p){ return s + ((p.grade && Number(p.grade.gradedTons)) || 0); }, 0));
+    w.gradeUnknownTons = round2(w.products.reduce(function(s,p){ return s + ((p.grade && Number(p.grade.unknownTons)) || 0); }, 0));
+    w.gradePassRate = w.gradeGradedTons > 0.00005 ? round2(w.gradePassTons / w.gradeGradedTons * 100) : null;
+    w.prodGradeFileName = gradeFileName || (deptData && deptData.prodGradeFileName) || '';
     w.products.sort(function(a,b){
       var sapDiff = (Number(b.sap) || 0) - (Number(a.sap) || 0);
       if(Math.abs(sapDiff) > 0.0001) return sapDiff;
@@ -1411,8 +2020,9 @@ function aggregateWorkshopsFromProducts(deptData, month, deptKey, products){
   // 无产品并集时：回退旧工段级数据，避免卡片全空
   if(!(products || []).length && (deptData && deptData.workshops || []).length){
     return (deptData.workshops || []).map(function(w){
+      var nid = normalizeWorkshopId(w.id);
       return {
-        id: normalizeWorkshopId(w.id),
+        id: nid,
         category: String(w.category || '未分类').trim(),
         categories: (w.categories || []).slice(),
         details: cloneData(w.details || []),
@@ -1421,10 +2031,17 @@ function aggregateWorkshopsFromProducts(deptData, month, deptKey, products){
         planned: round2(Number(w.planned) || 0),
         actual: round2(Number(w.actual) || 0),
         sap: round2(Number(w.sap) || 0),
+        sapOnPlan: round2(Number(w.sap) || 0),
+        actualOnPlan: round2(Number(w.actual) || 0),
+        offPlanSap: 0,
+        offPlanActual: 0,
         deviation: round2(Number(w.deviation) || 0),
         deviationRate: round2(Number(w.deviationRate) || 0),
         reason: String(w.reason || '').trim(),
-        dept: deptKey
+        dept: deptKey,
+        sapDaily: typeof getWorkshopSapDailySeries === 'function'
+          ? getWorkshopSapDailySeries(deptData, nid, month)
+          : []
       };
     }).filter(function(w){ return !!w.id; });
   }
@@ -1726,8 +2343,8 @@ function detectDataYearFromStore(s){
   });
   if(candidates.length){
     var maxSerial=Math.max.apply(null,candidates);
-    var dt=new Date((maxSerial-25569)*86400*1000);
-    return dt.getFullYear();
+    var dt=new Date(Date.UTC(1899,11,30)+maxSerial*86400000);
+    return dt.getUTCFullYear();
   }
   var builtAt=s&&s._builtAt;
   if(builtAt){
@@ -1741,10 +2358,42 @@ function detectDataYearFromStore(s){
 });
 var currentMonth = detectCurrentMonthFromStore(store);
 var dataYear = detectDataYearFromStore(store);
+var activeYear = dataYear; // 方案 A：只看当年，年只读
 var activeMonth = currentMonth;
 var activeDept = 'dept1';
+/** 生产监控页内组织：与顶栏/总览 activeDept 解耦，默认合计 */
+var activeProdDept = 'all';
 var activeView = 'dashboard';
 var activeProdZones = []; // empty = show all zones
+/** 生产监控计划源：run=生产运行计划；manual=手工/看板月度生产计划。呈现框始终为进度表全量产品。 */
+var activeProdPlanSource = 'run';
+function setProdPlanSource(source){
+  activeProdPlanSource = (source === 'manual') ? 'manual' : 'run';
+  if(typeof renderProduction === 'function') renderProduction();
+}
+/** 按切换取计划行：manual←monthlyPlanManual；run←monthlyPlanRun（无则回退 monthlyPlan） */
+function getDeptPlanRowsBySource(deptData, month, source){
+  var targetMonth = Number(month) || 0;
+  var src = source || (typeof activeProdPlanSource !== 'undefined' ? activeProdPlanSource : 'run');
+  var rows = [];
+  if(src === 'manual'){
+    rows = (deptData && deptData.monthlyPlanManual) || [];
+    if(!(rows && rows.length)) rows = (deptData && deptData.monthlyPlan) || [];
+  } else {
+    rows = (deptData && deptData.monthlyPlanRun) || [];
+    if(!(rows && rows.length)){
+      // 无独立运行计划快照时：若当前主计划就是运行计划，用 monthlyPlan
+      if((deptData && deptData.planSourceKind) === 'production_run_plan'){
+        rows = (deptData && deptData.monthlyPlan) || [];
+      } else {
+        rows = (deptData && deptData.monthlyPlan) || [];
+      }
+    }
+  }
+  return (rows || []).filter(function(p){
+    return planRowMatchesViewMonth(p, deptData, targetMonth);
+  });
+}
 var activeShipSampleFilter = 'all';
 var invSearchKeyword = '';
 var shipSampleSearch = '';
@@ -1775,7 +2424,9 @@ var shipDbState = {
   compareFrom: '',
   compareTo: '',
   importFile: '1.数据源/船样/船样.xlsx',
-  importDate: formatIsoDate(new Date()),
+  importDate: (typeof formatIsoDate === 'function'
+    ? formatIsoDate(new Date())
+    : new Date().toISOString().slice(0, 10)),
   stageFilter: 'all',
   routeFilter: 'all',
   delayFilter: 'all',
@@ -1795,6 +2446,7 @@ var shipDbState = {
   timelineExpandedTracks: {},
   timelineGroupsExpanded: {},
   timelineProcessExpanded: {},
+  timelineMatchHistoryExpanded: {},
   drawerTimelineCache: {},
   customerDrawer: {
     customerIdx: -1,
@@ -1921,9 +2573,36 @@ var qiHoldState = {
   sortDir: 'desc'
 };
 function getShipDbExportPayload(){
-  var snapshotDate=String(shipDbState.snapshotDate||'').trim();
+  // 导出时必须容错：store.js 中段若曾抛错，shipDbState 可能仍是 undefined（仅 hoisted）
+  var state = (typeof shipDbState !== 'undefined' && shipDbState) ? shipDbState
+    : ((typeof window !== 'undefined' && window.shipDbState) ? window.shipDbState : null);
+  if (!state || typeof state !== 'object') {
+    return {
+      offline: true,
+      exportedAt: new Date().toISOString(),
+      useLegacy: true,
+      snapshotDate: '',
+      routeFilter: 'all',
+      delayFilter: 'all',
+      categoryFilter: 'all',
+      seriesFilter: 'all',
+      compareFrom: '',
+      compareTo: '',
+      snapshots: [],
+      ordersBySnapshot: {},
+      loadedSnapshotDate: '',
+      analysisSummary: null,
+      analysisRows: [],
+      analysisCsv: '',
+      timelineKeyword: '',
+      timelineTracks: [],
+      timelineSummary: null,
+      exportSkipped: 'shipDbState_unavailable'
+    };
+  }
+  var snapshotDate=String(state.snapshotDate||'').trim();
   var currentSnapshot=null;
-  (shipDbState.snapshots||[]).some(function(item){
+  (state.snapshots||[]).some(function(item){
     if(String(item&&item.snapshot_date||'')===snapshotDate){
       currentSnapshot=cloneData(item);
       return true;
@@ -1935,28 +2614,28 @@ function getShipDbExportPayload(){
   }
   var ordersBySnapshot={};
   if(snapshotDate){
-    ordersBySnapshot[snapshotDate]=cloneData(shipDbState.allOrders||[]);
+    ordersBySnapshot[snapshotDate]=cloneData(state.allOrders||[]);
   }
   return {
     offline:true,
     exportedAt:new Date().toISOString(),
-    useLegacy:!!shipDbState.useLegacy && !(snapshotDate && (shipDbState.allOrders||[]).length),
+    useLegacy:!!state.useLegacy && !(snapshotDate && (state.allOrders||[]).length),
     snapshotDate:snapshotDate,
-    routeFilter:String(shipDbState.routeFilter||'all'),
-    delayFilter:String(shipDbState.delayFilter||'all'),
-    categoryFilter:String(shipDbState.categoryFilter||'all'),
-    seriesFilter:String(shipDbState.seriesFilter||'all'),
-    compareFrom:String(shipDbState.compareFrom||''),
-    compareTo:String(shipDbState.compareTo||''),
+    routeFilter:String(state.routeFilter||'all'),
+    delayFilter:String(state.delayFilter||'all'),
+    categoryFilter:String(state.categoryFilter||'all'),
+    seriesFilter:String(state.seriesFilter||'all'),
+    compareFrom:String(state.compareFrom||''),
+    compareTo:String(state.compareTo||''),
     snapshots:currentSnapshot?[currentSnapshot]:[],
     ordersBySnapshot:ordersBySnapshot,
     loadedSnapshotDate:snapshotDate,
-    analysisSummary:cloneData(shipDbState.analysisSummary||null),
-    analysisRows:cloneData(shipDbState.analysisRows||[]),
-    analysisCsv:String(shipDbState.analysisCsv||''),
-    timelineKeyword:String(shipDbState.timelineKeyword||''),
-    timelineTracks:cloneData(shipDbState.timelineTracks||[]),
-    timelineSummary:cloneData(shipDbState.timelineSummary||null)
+    analysisSummary:cloneData(state.analysisSummary||null),
+    analysisRows:cloneData(state.analysisRows||[]),
+    analysisCsv:String(state.analysisCsv||''),
+    timelineKeyword:String(state.timelineKeyword||''),
+    timelineTracks:cloneData(state.timelineTracks||[]),
+    timelineSummary:cloneData(state.timelineSummary||null)
   };
 }
 function hydrateShipDbStateFromExported(){
@@ -1991,10 +2670,26 @@ function hydrateShipDbStateFromExported(){
   return true;
 }
 function isShipDbOfflineMode(){
-  return !!shipDbState.offline;
+  // EXPORTED_SHIP_DB / 演示单文件在 hydrate 前就应视为离线，避免走在线接口 + rerender 递归卡死
+  if (shipDbState && shipDbState.offline) return true;
+  if (typeof window !== 'undefined') {
+    if (window.__SCM_DEMO_SHOWCASE || window.__SCM_OFFLINE_HTML) return true;
+    if (window.EXPORTED_SHIP_DB && typeof window.EXPORTED_SHIP_DB === 'object') return true;
+  }
+  return false;
+}
+function syncYearBadge() {
+  var el = document.getElementById('yearBadge');
+  if (!el) return;
+  var y = Number(activeYear) || Number(dataYear) || new Date().getFullYear();
+  activeYear = y;
+  el.textContent = y + '年';
 }
 function switchMonth(val) {
-  activeMonth = parseInt(val);
+  activeMonth = parseInt(val, 10);
+  // 方案 A：切月不改年，始终跟 dataYear
+  activeYear = Number(dataYear) || Number(activeYear) || new Date().getFullYear();
+  syncYearBadge();
   showView(activeView);
   if(typeof refreshProcRiskDrawer==='function') refreshProcRiskDrawer();
   if(typeof refreshProcFollowDrawer==='function') refreshProcFollowDrawer();
@@ -2111,8 +2806,9 @@ function getRegionRows(deptKey, deptData, withDeptPrefix, month, workshopsRows){
   (workshopsRows||deptData.workshops||[]).forEach(function(w){
     var area=String(w.zone||'未分区').trim()||'未分区';
     if(!wsAreaMap[area]) wsAreaMap[area]={actual:0,sap:0,hasSap:false,fromMerge:!!workshopsRows};
-    var oa=Number(w.actual)||0;
-    var sapVal=Number(w.sap);
+    // 合并层工段已把无计划入库从达成口径拆出；区域完成率用有计划部分
+    var oa=(w.actualOnPlan != null && workshopsRows) ? (Number(w.actualOnPlan)||0) : (Number(w.actual)||0);
+    var sapVal=(w.sapOnPlan != null && workshopsRows) ? Number(w.sapOnPlan) : Number(w.sap);
     wsAreaMap[area].actual += oa;
     if(!isNaN(sapVal)){
       wsAreaMap[area].sap += sapVal;
@@ -2182,6 +2878,31 @@ function getRegionRows(deptKey, deptData, withDeptPrefix, month, workshopsRows){
     return (Number(r.plan)||0)!==0 || (Number(r.actual)||0)!==0 || (Number(r.sap)||0)!==0;
   });
 }
+/** 制造二部 6401：无手工计划分解量时的入库，不计入计划完成率汇总（生产监控明细仍展示） */
+function getOffPlan6401Exclusion(deptKey, month){
+  month = Number(month) || 0;
+  if (!month || deptKey !== 'dept2') return { sap: 0, oa: 0, byZone: {} };
+  var deptData = getDeptStore('dept2');
+  if (!deptData) return { sap: 0, oa: 0, byZone: {} };
+  var sap = 0, oa = 0, byZone = {};
+  (buildMergedWorkshopProducts(deptData, month) || []).forEach(function(p){
+    if (normalizeProductSeriesKey(p.category) !== '6401') return;
+    if ((Number(p.planned) || 0) > 0.0001) return;
+    var z = String(p.zone || '制造二部').trim() || '制造二部';
+    var ps = Number(p.sap) || 0;
+    var pa = Number(p.actual) || 0;
+    sap += ps;
+    oa += pa;
+    if (!byZone[z]) byZone[z] = { sap: 0, oa: 0 };
+    byZone[z].sap += ps;
+    byZone[z].oa += pa;
+  });
+  Object.keys(byZone).forEach(function(z){
+    byZone[z].sap = round2(byZone[z].sap);
+    byZone[z].oa = round2(byZone[z].oa);
+  });
+  return { sap: round2(sap), oa: round2(oa), byZone: byZone };
+}
 function getDeptPlanSummary(deptKey, month){
   var deptData=getDeptStore(deptKey);
   var monthEntry=(deptData.monthly||[])[month-1] || {dye:0,actual:0};
@@ -2197,14 +2918,61 @@ function getDeptPlanSummary(deptKey, month){
   var completed=round2(monthPlans.reduce(function(s,x){return s+(Number(x.completed)||0);},0));
   var sapActual=round2(Number(monthEntry.dye)||0);
   var oaActual=round2(Number(monthEntry.actual)||0);
+  // 月度表已有该月行时（含 actual/dye=0），禁止再用 regions/工段快照兜底，避免 11 月串上 10 月 OA
+  var hasMonthlyRow = !!(deptData.monthly || [])[month - 1];
   if(monthPlan<=0 && regions.length>0){
     monthPlan=round2(regions.reduce(function(s,r){ return s + (Number(r.plan)||0); },0));
   }
-  if(sapActual<=0 && regions.length>0){
+  if(!hasMonthlyRow && sapActual<=0 && regions.length>0){
     sapActual=round2(regions.reduce(function(s,r){ return s + (Number(r.sap)||0); },0));
   }
-  if(oaActual<=0 && regions.length>0){
+  if(!hasMonthlyRow && oaActual<=0 && regions.length>0){
     oaActual=round2(regions.reduce(function(s,r){ return s + (Number(r.actual)||0); },0));
+  }
+  // 月度染颜料完成率仍只剔二部 6401 无计划（表内经常已经不含，探测后不减第二次）。
+  // 工段/区域达成率按 sapOnPlan，所有无计划入库都不进分子；区域行不再减第二次。
+  var offPlan6401 = getOffPlan6401Exclusion(deptKey, month);
+  if ((offPlan6401.sap || 0) > 0 || (offPlan6401.oa || 0) > 0) {
+    var excludeSapFromMonthly = Number(offPlan6401.sap) || 0;
+    var excludeOaFromMonthly = Number(offPlan6401.oa) || 0;
+    if (excludeSapFromMonthly > 0.0001 || excludeOaFromMonthly > 0.0001) {
+      var mergedForOff = buildMergedWorkshopProducts(deptData, month) || [];
+      var sapInclOff = round2(mergedForOff.reduce(function(s, p){ return s + (Number(p.sap) || 0); }, 0));
+      var oaInclOff = round2(mergedForOff.reduce(function(s, p){ return s + (Number(p.actual) || 0); }, 0));
+      if (excludeSapFromMonthly > 0.0001 && sapInclOff > 0.01) {
+        var sapExclOff = round2(Math.max(0, sapInclOff - excludeSapFromMonthly));
+        // 月度 dye 更接近「已剔除」口径 → Excel 已扣过，勿对 monthly 再减
+        if (Math.abs(sapActual - sapExclOff) + 0.05 < Math.abs(sapActual - sapInclOff)) {
+          excludeSapFromMonthly = 0;
+          offPlan6401 = Object.assign({}, offPlan6401, { sapAlreadyExcludedFromMonthly: true });
+        }
+      }
+      if (excludeOaFromMonthly > 0.0001 && oaInclOff > 0.01) {
+        var oaExclOff = round2(Math.max(0, oaInclOff - excludeOaFromMonthly));
+        if (Math.abs(oaActual - oaExclOff) + 0.05 < Math.abs(oaActual - oaInclOff)) {
+          excludeOaFromMonthly = 0;
+          offPlan6401 = Object.assign({}, offPlan6401, { oaAlreadyExcludedFromMonthly: true });
+        }
+      }
+    }
+    sapActual = round2(Math.max(0, sapActual - excludeSapFromMonthly));
+    oaActual = round2(Math.max(0, oaActual - excludeOaFromMonthly));
+    // 合并层区域 SAP 已是 sapOnPlan，这里再减会把无计划入库扣两次
+    var regionAlreadyExcludesOffPlan = (monthWorkshops || []).some(function(w){ return w && w.sapOnPlan != null; });
+    if (regions && regions.length && !regionAlreadyExcludesOffPlan) {
+      regions = regions.map(function(r){
+        var o = offPlan6401.byZone && offPlan6401.byZone[r.name];
+        if (!o && regions.length === 1) o = { sap: offPlan6401.sap, oa: offPlan6401.oa };
+        if (!o) return r;
+        var next = Object.assign({}, r);
+        next.sap = round2(Math.max(0, (Number(next.sap) || 0) - (o.sap || 0)));
+        next.actual = round2(Math.max(0, (Number(next.actual) || 0) - (o.oa || 0)));
+        next.diff = round2(next.sap - (Number(next.plan) || 0));
+        return next;
+      }).filter(function(r){
+        return (Number(r.plan)||0)!==0 || (Number(r.actual)||0)!==0 || (Number(r.sap)||0)!==0;
+      });
+    }
   }
   if(completed<=0 && oaActual>0 && monthPlans.length===0){
     completed=oaActual;
@@ -2222,7 +2990,8 @@ function getDeptPlanSummary(deptKey, month){
     oaRate:monthPlan>0?oaActual/monthPlan:0,
     completedRate:monthPlan>0?completed/monthPlan:0,
     regions:regions,
-    plans:monthPlans
+    plans:monthPlans,
+    offPlan6401: offPlan6401
   };
 }
 function getVisiblePlanSummaries(month){
@@ -2247,12 +3016,28 @@ function getActiveData() {
   var dept2=getDeptStore('dept2');
   if (activeDept === 'all') {
     var mergedRegions = getRegionRows('dept1', dept1, true, activeMonth).concat(getRegionRows('dept2', dept2, true, activeMonth));
+    var mergedDaily = (typeof mergeDailyByDate === 'function')
+      ? mergeDailyByDate((dept1.daily || []).concat(dept2.daily || []))
+      : (dept1.daily || []).concat(dept2.daily || []);
+    // 合计累计按合并后的日行重算（避免 concat 双行）
+    var cumA = 0, cumP = 0, prevM = 0;
+    mergedDaily = mergedDaily.map(function(row){
+      var mon = (typeof serialToMonth === 'function') ? serialToMonth(row.date) : 0;
+      if (mon !== prevM) { cumA = 0; cumP = 0; prevM = mon; }
+      cumA += Number(row.actualIn) || 0;
+      cumP += Number(row.planIn) || 0;
+      return Object.assign({}, row, {
+        cumActual: Math.round(cumA * 100) / 100,
+        cumPlan: Math.round(cumP * 100) / 100,
+        diff: Math.round(((Number(row.actualIn) || 0) - (Number(row.planIn) || 0)) * 100) / 100
+      });
+    });
     return {
       monthly: (dept1.monthly || buildEmptyMonthly()).map(function(m, i) {
         var d2 = (dept2.monthly || [])[i] || {};
         return { month: m.month, dye: (m.dye||0)+(d2.dye||0), actual: (m.actual||0)+(d2.actual||0), mix: (m.mix||0)+(d2.mix||0), powder: (m.powder||0)+(d2.powder||0), logistics: (m.logistics||0)+(d2.logistics||0), sales: (m.sales||0)+(d2.sales||0) };
       }),
-      daily: (dept1.daily || []).concat(dept2.daily || []),
+      daily: mergedDaily,
       workshops: (dept1.workshops || []).concat(dept2.workshops || []),
       regions: mergedRegions,
       efficiency: dept1.efficiency || {},
@@ -2265,9 +3050,59 @@ function getActiveData() {
   }
   return dept1;
 }
+/** 组织切换条：只放在真正吃组织口径的页面内，不再用顶栏全局切换 */
+function buildPageDeptSwitchHtml(opts){
+  opts = opts || {};
+  var mode = opts.mode || 'global'; // global→activeDept；production→activeProdDept
+  var cur = mode === 'production'
+    ? ((typeof activeProdDept !== 'undefined' && activeProdDept) ? activeProdDept : 'all')
+    : ((typeof activeDept !== 'undefined' && activeDept) ? activeDept : 'dept1');
+  var onchange = mode === 'production' ? 'switchProdDept(this.value)' : 'switchDept(this.value)';
+  var name = mode === 'production' ? 'pageProdDeptSwitch' : 'pageDeptSwitch';
+  var title = opts.title || '组织';
+  var tip = opts.tip || '仅本页生效';
+  var h = '<div class="page-dept-switch" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 12px;font-size:12px">';
+  h += '<span style="color:var(--text-dim)">'+title+'</span>';
+  [
+    { v:'dept1', l:'制造一部' },
+    { v:'dept2', l:'制造二部' },
+    { v:'all', l:'合计' }
+  ].forEach(function(opt){
+    var on = cur === opt.v;
+    h += '<label style="cursor:pointer;display:inline-flex;align-items:center;gap:4px;padding:3px 10px;border-radius:4px;border:1px solid var(--border);background:'+(on?'var(--primary)':'var(--surface)')+';color:'+(on?'#fff':'var(--text)')+';font-size:11px">';
+    h += '<input type="radio" name="'+name+'" value="'+opt.v+'" '+(on?'checked':'')+' onchange="'+onchange+'" style="display:none">'+opt.l;
+    h += '</label>';
+  });
+  h += '<span style="font-size:11px;color:var(--text-muted)">'+tip+'</span>';
+  h += '</div>';
+  return h;
+}
+function switchProdDept(val){
+  activeProdDept = (val === 'dept1' || val === 'dept2') ? val : 'all';
+  if (typeof renderProduction === 'function') renderProduction();
+}
+function syncPageDeptSwitchUI(){
+  var cur = (typeof activeDept !== 'undefined' && activeDept) ? activeDept : 'dept1';
+  var label = cur === 'dept1' ? '制造一部' : cur === 'dept2' ? '制造二部' : '合计';
+  var b = document.getElementById('dateBadge');
+  // 顶栏徽章仅作弱提示；真正切换在页面内
+  if (b) {
+    var deptViews = { dashboard:1, efficiency:1, variance:1, plan6:1 };
+    if (deptViews[typeof activeView !== 'undefined' ? activeView : '']) {
+      b.style.display = '';
+      b.textContent = label;
+    } else {
+      b.style.display = 'none';
+    }
+  }
+  var topSel = document.getElementById('deptSelect');
+  if (topSel) {
+    topSel.value = cur;
+    topSel.style.display = 'none';
+  }
+}
 function switchDept(val) {
   activeDept = val;
-  var b = document.getElementById('dateBadge');
-  if (b) b.textContent = val === 'dept1' ? '制造一部' : val === 'dept2' ? '制造二部' : '合计';
+  syncPageDeptSwitchUI();
   showView(activeView);
 }

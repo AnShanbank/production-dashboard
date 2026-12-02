@@ -1,7 +1,8 @@
 // --- Efficiency View ---
 function renderEfficiency(){
   const e=getActiveData().efficiency;
-  let h='<h2 style="margin-bottom:14px;font-size:17px">人效分析</h2>';
+  let h='<h2 style="margin-bottom:10px;font-size:17px">人效分析</h2>';
+  h+=(typeof buildPageDeptSwitchHtml==='function'?buildPageDeptSwitchHtml({title:'组织',tip:'本页人效按所选组织'}):'');
   h+='<div class="eff-row">';
   h+=`<div class="eff-big target"><div class="val">${e.yearlyTarget}</div><div class="lbl">年度目标人效</div></div>`;
   h+=`<div class="eff-big actual"><div class="val">${fmt(e.cumulativeActual)}</div><div class="lbl">累计实际人效</div></div>`;
@@ -34,7 +35,8 @@ function renderEfficiency(){
 // --- Variance View ---
 function renderVariance(){
   const w=getActiveData().workshops;
-  let h='<h2 style="margin-bottom:14px;font-size:17px">差异分析</h2>';
+  let h='<h2 style="margin-bottom:10px;font-size:17px">差异分析</h2>';
+  h+=(typeof buildPageDeptSwitchHtml==='function'?buildPageDeptSwitchHtml({title:'组织',tip:'本页工段差异按所选组织'}):'');
   h+='<div class="charts-row">';
   h+='<div class="chart-box"><h3>工段计划偏差排序</h3><div class="chart-wrap"><canvas id="chartDev"></canvas></div></div>';
   h+='<div class="chart-box"><h3>差异原因记录</h3><div style="max-height:240px;overflow-y:auto;padding:4px 0">';
@@ -45,13 +47,14 @@ function renderVariance(){
   h+='</div></div></div>';
 
   // Daily deviation heatmap
-  h+='<div class="table-box"><h3>日差异热力表（'+activeMonth+'月 — 颜色越深偏差越大）</h3><div class="table-wrap"><table><thead><tr><th>日期</th>';
+  var ymLabel=(typeof formatYearMonthLabel==='function'?formatYearMonthLabel(activeMonth,activeYear):(activeMonth+'月'));
+  h+='<div class="table-box"><h3>日差异热力表（'+ymLabel+' — 颜色越深偏差越大）</h3><div class="table-wrap"><table><thead><tr><th>日期</th>';
   w.forEach(x=>{h+=`<th>${x.id}</th>`;});
   h+='</tr></thead><tbody>';
 
   let days=filterDailyByMonth(getActiveData().daily,activeMonth);var todaySerial=Math.floor(Date.now()/86400000)+25569;days=days.filter(function(d){return d.date<=todaySerial;});
   if(days.length===0){
-    h+='<tr><td colspan="'+(w.length+1)+'" style="text-align:center;padding:24px;color:var(--text-dim)">'+activeMonth+'月无日明细数据，无法生成热力图</td></tr>';
+    h+='<tr><td colspan="'+(w.length+1)+'" style="text-align:center;padding:24px;color:var(--text-dim)">'+ymLabel+'无日明细数据（CHANLIANG/XIAOSHOU），无法生成热力图</td></tr>';
   } else {
   const totalAbsDev=w.reduce((s,x)=>s+Math.abs(x.deviation),0)||1;
     days.forEach(d=>{
@@ -94,7 +97,8 @@ function renderPlan6(){
   total.oaRate=total.monthPlan>0?total.oaActual/total.monthPlan:0;
   total.completed=round2(total.completed||0);
   total.decomposed=round2(total.decomposed||0);
-  var h='<h2 style="margin-bottom:14px;font-size:17px">生产计划 <span style="font-size:11px;color:var(--text-muted)">月计划取 E列；截止计划=日列1号～当日前一天累计(kg÷1000)；截止完成取生产进度表 F列</span></h2>';
+  var h='<h2 style="margin-bottom:10px;font-size:17px">生产计划 <span style="font-size:11px;color:var(--text-muted)">月计划取 E列；截止计划=日列1号～当日前一天累计(kg÷1000)；截止完成取生产进度表 F列</span></h2>';
+  h+=(typeof buildPageDeptSwitchHtml==='function'?buildPageDeptSwitchHtml({title:'组织',tip:'本页计划完成率按所选组织'}):'');
   if(summaries.length===0){
     h+='<div class="alert-box" style="margin:16px 0"><p>暂无'+activeMonth+'月月度生产计划数据</p></div>';
     document.getElementById('contentArea').innerHTML=h;
@@ -158,10 +162,16 @@ function renderImport(){
   h+='<div style="font-size:12px;color:var(--text-dim);margin-bottom:10px">'+(lanImport
     ? '当前是局域网地址，将直接读取本机服务器上的「1.数据源」最新文件，刷新后会同步给同事（同事保持页面打开即可，约 15 秒内更新）。'
     : '自动识别 1.数据源 文件夹下的最新文件（只需选择一次文件夹，后续直接刷新）')+'</div>';
-  h+='<div style="display:flex;gap:8px;flex-wrap:wrap">';
+  h+='<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">';
   h+='<button class="btn btn-primary" onclick="autoImportFolder()" style="font-size:13px;padding:8px 20px">&#x21BB; 开始识别</button>';
   h+='<button class="btn btn-sm" onclick="reselectImportFolder()" style="font-size:13px;padding:8px 16px">'+(lanImport?'重新扫描服务器':'重选文件夹')+'</button>';
+  // 仅本机/局域网服务可用；云端只读页不会进导入页
+  if (!(window.__SCM_CLOUDBASE__ === true || (window.__SCM_CLOUDBASE__ && window.__SCM_CLOUDBASE__.readOnly))) {
+    h+='<button class="btn btn-primary" id="btnDeployCloud" onclick="deployCloudData()" style="font-size:13px;padding:8px 20px" title="将当前 data.js 打包上传到腾讯云 /scm/">&#x2601; 部署云端数据</button>';
+    h+='<span id="deployCloudStatus" style="font-size:11px;color:var(--text-dim)"></span>';
+  }
   h+='</div>';
+  h+='<div style="font-size:11px;color:var(--text-dim);margin-top:8px">流程：先「开始识别」刷新本机 → 再点「部署云端数据」同步到 CloudBase（同事打开云端链接即可看到）。</div>';
   h+='</div>';
 
   h+='<div style="background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:12px 14px;margin-bottom:16px">';
@@ -241,6 +251,79 @@ function renderImport(){
         if(f)processFile(idx,f);
       });
     })(i);
+  }
+}
+
+/** 本机：把当前 data.js 部署到腾讯云 /scm/（需 server.js 提供 /api/deploy-cloud）
+ *  结果只写页内 tip，不用 alert，方便 Agent/脚本跑完不必点「确定」。
+ *  Agent 优先：curl POST /api/deploy-cloud 或 scripts\部署云端数据.bat
+ */
+async function deployCloudData() {
+  var btn = document.getElementById('btnDeployCloud');
+  var tip = document.getElementById('deployCloudStatus');
+  function setTip(text, color) {
+    if (tip) {
+      tip.textContent = text || '';
+      tip.style.color = color || 'var(--text-dim)';
+    }
+  }
+  if (window.__SCM_CLOUDBASE__ === true || (window.__SCM_CLOUDBASE__ && window.__SCM_CLOUDBASE__.readOnly)) {
+    setTip('当前是云端只读页，请在本机看板部署', 'var(--warning, #f59e0b)');
+    return;
+  }
+  if (btn) btn.disabled = true;
+  setTip('正在启动云端部署…', 'var(--primary)');
+  var apiBase = (location && location.origin ? location.origin : '') + '/api';
+  try {
+    var startRes = await fetch(apiBase + '/deploy-cloud', {
+      method: 'POST',
+      cache: 'no-store',
+      headers: { 'Accept': 'application/json' }
+    });
+    var startBody = await startRes.json().catch(function () { return {}; });
+    if (startRes.status === 404) {
+      throw new Error(
+        '接口 /api/deploy-cloud 不存在（HTTP 404）。请 Ctrl+F5 强刷，并重启 node server.js'
+      );
+    }
+    if (!startRes.ok && !(startBody && startBody.busy)) {
+      throw new Error((startBody && (startBody.error || startBody.message)) || ('HTTP ' + startRes.status));
+    }
+    setTip('部署进行中（约几十秒）…', 'var(--primary)');
+    var deadline = Date.now() + 180000;
+    var last = null;
+    var sawBusy = !!(startBody && (startBody.busy || (startBody.status && startBody.status.busy)));
+    while (Date.now() < deadline) {
+      await new Promise(function (r) { setTimeout(r, 1500); });
+      var stRes = await fetch(apiBase + '/deploy-cloud-status', {
+        cache: 'no-store',
+        headers: { 'Accept': 'application/json' }
+      });
+      if (stRes.status === 404) {
+        throw new Error('缺少 /api/deploy-cloud-status，请重启 server.js 后强刷');
+      }
+      var stBody = await stRes.json().catch(function () { return {}; });
+      var status = (stBody && stBody.status) || {};
+      if (status.busy) sawBusy = true;
+      last = status.last;
+      // 刚启动时 last 可能仍是上一次成功结果；等 busy 结束后再读 last
+      if (!status.busy && (sawBusy || last)) break;
+      setTip('部署进行中…', 'var(--primary)');
+    }
+    if (last && last.ok) {
+      var built = last.builtAt || ((store && store._builtAt) || '');
+      setTip('已同步云端 · 批次 ' + (built || '未知'), 'var(--success, #22c55e)');
+      if (typeof updateSavedBadge === 'function') updateSavedBadge();
+    } else if (last && !last.ok) {
+      var failMsg = (last.message || '部署失败') + ((last.logTail || '').slice(-200) ? ' · ' + String(last.logTail).slice(-200) : '');
+      setTip(failMsg, 'var(--danger, #ef4444)');
+    } else {
+      setTip('等待超时：可稍后刷新云端页，或运行 scripts\\部署云端数据.bat', 'var(--warning, #f59e0b)');
+    }
+  } catch (e) {
+    setTip('部署失败：' + ((e && e.message) || e) + '（需本机 server.js + tcb login）', 'var(--danger, #ef4444)');
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 

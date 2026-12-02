@@ -3,16 +3,49 @@
 // ============================================================
 
 // --- Dashboard (本月总览) ---
+/** 总览库存预警：优先 store.inv（库存报表），回退 dept.inventory（旧 ZPPR013） */
+function getDashboardInvAlerts(limit){
+  limit = limit || 6;
+  var inv = (typeof store !== 'undefined' && store.inv) || {};
+  var prods = (inv.dyeProducts || []).concat(inv.interProducts || []);
+  if (!prods.length && inv.products) prods = inv.products;
+  if (!prods.length) prods = (getActiveData().inventory || []);
+  return prods
+    .filter(function(i){ return (Number(i.stock) || 0) < 10; })
+    .sort(function(a, b){ return (Number(a.stock) || 0) - (Number(b.stock) || 0); })
+    .slice(0, limit);
+}
+function dashboardInvAlertLabel(item){
+  var code = String(item && item.code || '').trim();
+  var name = (typeof invProductDisplayName === 'function')
+    ? invProductDisplayName(item)
+    : String((item && (item.name || item.category)) || '').trim();
+  if (code && name && name !== code) return code + ' ' + name;
+  return code || name || '—';
+}
+/** 首页 KPI：制造二部 6401 无计划入库剔除量（已并入 getDeptPlanSummary；此处仅供展示/日推说明） */
+function getDashboardOffPlan6401Exclusion(month){
+  month = Number(month) || 0;
+  if (!month) return { sap: 0, oa: 0 };
+  if (activeDept !== 'all' && activeDept !== 'dept2') return { sap: 0, oa: 0 };
+  if (typeof getOffPlan6401Exclusion !== 'function') return { sap: 0, oa: 0 };
+  var off = getOffPlan6401Exclusion('dept2', month);
+  return { sap: off.sap || 0, oa: off.oa || 0 };
+}
 function renderDashboard(){
   const p=getActiveData(), scData=getSCData(activeMonth), s=scData;
-  const m=p.monthly[activeMonth-1];
-  const totalDye=p.monthly.reduce(function(a,x){return a+(x.dye||0);},0);
+  const monthlyRows=p.monthly||[];
+  const totalDye=monthlyRows.reduce(function(a,x){return a+(x.dye||0);},0);
   const planSummary=getActivePlanSummary(activeMonth);
   const planSummaryList=planSummary.list||[];
+  // planSummary 已按 6401 无计划入库剔除，与生产计划页同口径
   let totalPlan=round2(planSummary.monthPlan||0);
   let totalPlanCompleted=round2(planSummary.sapActual||0);
+  let dashOaCompleted=round2(planSummary.oaActual||0);
+  const dashDye=totalPlanCompleted;
+  const dashActual=dashOaCompleted;
   let sapPlanRate=totalPlan>0?totalPlanCompleted/totalPlan:0;
-  let oaPlanRate=totalPlan>0?round2(planSummary.oaActual||0)/totalPlan:0;
+  let oaPlanRate=totalPlan>0?dashOaCompleted/totalPlan:0;
   const isCurrentMonth=(activeMonth===currentMonth);
   const deptLabel=activeDept==='all'?'制造一部 + 制造二部':getDeptLabel(activeDept);
   let h='';
@@ -23,39 +56,52 @@ function renderDashboard(){
   var lastActualDay='';
   var monthDaily=filterDailyByMonth(getActiveData().daily,activeMonth);
   if(monthDaily.length>0){
-    var firstDate=serialToDate(monthDaily[0].date);
-    var lastDate=serialToDate(monthDaily[monthDaily.length-1].date);
-    var lastActualIdx=-1;
-    for(var i=monthDaily.length-1;i>=0;i--){if((monthDaily[i].sapIn||monthDaily[i].actualIn||0)>0){lastActualIdx=i;break;}}
-    var dataEnd=lastActualIdx>=0?serialToDate(monthDaily[lastActualIdx].date):lastDate;
+    var firstSerial=0,lastSerial=0,lastActualSerial=0;
+    for(var i=0;i<monthDaily.length;i++){
+      var ser=Number(monthDaily[i].date)||0;
+      if(!ser) continue;
+      if(!firstSerial||ser<firstSerial) firstSerial=ser;
+      if(ser>lastSerial) lastSerial=ser;
+      if((monthDaily[i].sapIn||monthDaily[i].actualIn||0)>0&&ser>lastActualSerial) lastActualSerial=ser;
+    }
+    var firstDate=firstSerial?serialToDate(firstSerial):'';
+    var lastDate=lastSerial?serialToDate(lastSerial):'';
+    var dataEnd=lastActualSerial?serialToDate(lastActualSerial):lastDate;
     dailyRange='<span style="font-size:11px;color:var(--text-dim);font-weight:400">数据: '+firstDate+' ~ '+lastDate+'（数据截至 '+dataEnd+'）</span>';
-    if(lastActualIdx>=0){
-      const d=new Date((monthDaily[lastActualIdx].date-25569)*86400*1000);
+    if(lastActualSerial){
+      const d=new Date((lastActualSerial-25569)*86400*1000);
       lastActualDay=d.getDate();
     }
   }
-  h+='<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px"><span style="font-size:16px;font-weight:700">'+activeMonth+'月运营概览</span><span class="topbar-badge">'+deptLabel+'</span><span class="topbar-badge">'+(isCurrentMonth?'当前月份':'历史月份')+'</span>'+dailyRange+'</div>';
+  h+=(typeof buildPageDeptSwitchHtml==='function'?buildPageDeptSwitchHtml({title:'组织',tip:'本页产量/计划按所选组织汇总'}):'');
+  var ymLabel=(typeof formatYearMonthLabel==='function'?formatYearMonthLabel(activeMonth,activeYear):(activeMonth+'月'));
+  h+='<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px"><span style="font-size:16px;font-weight:700">'+ymLabel+'运营概览</span><span class="topbar-badge">'+deptLabel+'</span><span class="topbar-badge">'+(isCurrentMonth?'当前月份':'历史月份')+'</span>'+dailyRange+'</div>';
   h+='<div class="kpi-row" onclick="handleKpiClick(event)">';
   // Dye card: SAP入库 + 实际入库 合并显示
   var dyeSub=isCurrentMonth
     ? ('月计划 '+fmt(totalPlan)+'吨 | SAP完成率 '+fmt(sapPlanRate*100,1)+'%<br>OA完成率 '+fmt(oaPlanRate*100,1)+'%'+(planSummaryList.length>1?' | 已按部门拆分':''))
     : ('年累计 '+fmt(totalDye)+'吨 | 月均 '+fmt(totalDye/activeMonth)+'吨');
-  h+=kpiCardDual('染颜料产量('+activeMonth+'月)','SAP入库',fmt(m.dye),'实际入库',fmt(m.actual||0),'primary',dyeSub,'{"t":"dye","month":'+activeMonth+'}');
-  h+=kpiCard('销售订单('+activeMonth+'月·总计)',fmt(s.metrics['销售订单'].monthly),'吨','success','月计划 '+s.metrics['销售订单'].plan+' | 完成率 '+pct(s.metrics['销售订单'].rate),'{"t":"sc_metric","key":"销售订单","month":'+activeMonth+',"label":"销售订单","unit":"吨"}');
-  h+=kpiCard('销售额('+activeMonth+'月·总计)',fmt(s.metrics['销售额'].monthly),'万元','purple','月计划 '+s.metrics['销售额'].plan+'万 | 完成率 '+pct(s.metrics['销售额'].rate),'{"t":"sc_metric","key":"销售额","month":'+activeMonth+',"label":"销售额","unit":"万元"}');
-  h+=kpiCard('厂区发货('+activeMonth+'月·总计)',fmt(s.metrics['厂区发货'].monthly),'吨','warning','日均 '+fmt(s.metrics['厂区发货'].monthly/31)+' 吨','{"t":"sc_metric","key":"厂区发货","month":'+activeMonth+',"label":"厂区发货","unit":"吨"}');
-  h+=kpiCard('半成品入库('+activeMonth+'月)',fmt(s.metrics['半成品入库'].monthly),'吨','primary','月计划 '+(s.metrics['半成品入库'].plan||'-')+'吨 | 完成率 '+pct(s.metrics['半成品入库'].rate),'{"t":"sc_metric","key":"半成品入库","month":'+activeMonth+',"label":"半成品入库","unit":"吨"}');
+  h+=kpiCardDual('染颜料产量('+ymLabel+')','SAP入库',fmt(dashDye),'实际入库',fmt(dashActual),'primary',dyeSub,'{"t":"dye","month":'+activeMonth+'}');
+  var scMetrics=s.metrics||{};
+  var scOrder=scMetrics['销售订单']||{};
+  var scSalesAmt=scMetrics['销售额']||{};
+  var scFactoryShip=scMetrics['厂区发货']||{};
+  var scSemiIn=scMetrics['半成品入库']||{};
+  h+=kpiCard('销售订单('+activeMonth+'月·总计)',fmt(scOrder.monthly),'吨','success','','{"t":"sc_metric","key":"销售订单","month":'+activeMonth+',"label":"销售订单","unit":"吨"}');
+  h+=kpiCard('销售额('+activeMonth+'月·总计)',fmt(scSalesAmt.monthly),'万元','purple','','{"t":"sc_metric","key":"销售额","month":'+activeMonth+',"label":"销售额","unit":"万元"}');
+  h+=kpiCard('厂区发货('+activeMonth+'月·总计)',fmt(scFactoryShip.monthly),'吨','warning','日均 '+fmt((scFactoryShip.monthly||0)/31)+' 吨','{"t":"sc_metric","key":"厂区发货","month":'+activeMonth+',"label":"厂区发货","unit":"吨"}');
+  h+=kpiCard('半成品入库('+activeMonth+'月)',fmt(scSemiIn.monthly),'吨','primary','月计划 '+(scSemiIn.plan||'-')+'吨 | 完成率 '+pct(scSemiIn.rate||0),'{"t":"sc_metric","key":"半成品入库","month":'+activeMonth+',"label":"半成品入库","unit":"吨"}');
   // Plan completion rate: current month uses real plan; past months compare vs monthly average
   if(isCurrentMonth){
     var dayText=lastActualDay?('截止'+lastActualDay+'日'):'暂无数据';
     h+=kpiCard('生产计划完成率(SAP)',fmt(sapPlanRate*100,1),'%',sapPlanRate>=0.9?'success':sapPlanRate>=0.7?'warning':'danger',dayText+' SAP '+fmt(totalPlanCompleted)+' / '+fmt(totalPlan)+' 吨<br>OA完成率 '+fmt(oaPlanRate*100,1)+'%','{"t":"plan","month":'+activeMonth+'}');
   } else {
     var pastMonths=activeMonth;
-    var pastTotal=p.monthly.reduce(function(a,x,i){return i<activeMonth?a+(x.dye||0):a;},0);
+    var pastTotal=monthlyRows.reduce(function(a,x,i){return i<activeMonth?a+(x.dye||0):a;},0);
     var pastAvg=pastTotal/pastMonths;
-    var pastRate=pastAvg>0?m.dye/pastAvg:0;
+    var pastRate=pastAvg>0?dashDye/pastAvg:0;
     var pastClr=pastRate>=1?'success':pastRate>=0.85?'warning':'danger';
-    h+=kpiCard('月产量达成('+activeMonth+'月)',fmt(m.dye),'吨',pastClr,'本月 '+fmt(m.dye)+' 吨 | 月均 '+fmt(pastAvg)+' 吨 | 达成率 '+fmt(pastRate*100,1)+'%','{"t":"past_month","month":'+activeMonth+'}');
+    h+=kpiCard('月产量达成('+activeMonth+'月)',fmt(dashDye),'吨',pastClr,'本月 '+fmt(dashDye)+' 吨 | 月均 '+fmt(pastAvg)+' 吨 | 达成率 '+fmt(pastRate*100,1)+'%','{"t":"past_month","month":'+activeMonth+'}');
   }
   h+='</div>';
   h+='</div>';
@@ -64,9 +110,9 @@ function renderDashboard(){
   h+='<div class="chain-row">';
   const chain=[['销售订单','primary'],['半成品下单','purple'],['半成品入库','primary'],['粉碎','warning'],['包装','success'],['厂区发货','success']];
   chain.forEach(([k,clr],i)=>{
-    const v=s.metrics[k];
+    const v=scMetrics[k]||{monthly:0,unit:'',rate:0};
     const rate=v.rate||0;
-    const cls=rate>=0.95?'ok':rate>=0.7?'warn':'bad';
+    const cls=(k==='销售订单')?'ok':(rate>=0.95?'ok':rate>=0.7?'warn':'bad');
     const clickable=k==='厂区发货';
     const clickAttr=clickable?' style="cursor:pointer" title="点击查看各产品发货量" onclick="openFactoryShipFromChain('+activeMonth+')"':'';
     h+=`<div class="chain-node ${cls}"${clickAttr}><div class="cn-val">${fmt(v.monthly)}</div><div class="cn-lbl">${k}(${v.unit})${clickable?' ▸':''}</div></div>`;
@@ -76,12 +122,12 @@ function renderDashboard(){
 
   // Charts: current month daily production + weekly breakdown
   h+='<div class="charts-row">';
-  h+='<div class="chart-box"><h3>'+activeMonth+'月 日入库/发货跟踪</h3><div class="chart-wrap"><canvas id="chartDaily"></canvas></div></div>';
-  h+='<div class="chart-box"><h3>'+activeMonth+'月 供应链周度对比</h3><div class="chart-wrap"><canvas id="chartWeekly"></canvas></div></div>';
+  h+='<div class="chart-box"><h3>'+ymLabel+' 日入库/发货跟踪</h3><div class="chart-wrap"><canvas id="chartDaily"></canvas></div></div>';
+  h+='<div class="chart-box"><h3>'+ymLabel+' 供应链周度对比</h3><div class="chart-wrap"><canvas id="chartWeekly"></canvas></div></div>';
   h+='</div>';
 
   // Daily tracking table
-  h+='<div class="table-box"><h3>'+activeMonth+'月 日跟踪表（入库/发货/差异）</h3><div class="table-wrap"><table><thead><tr>';
+  h+='<div class="table-box"><h3>'+ymLabel+' 日跟踪表（入库/发货/差异）</h3><div class="table-wrap"><table><thead><tr>';
   h+='<th>日期</th><th>SAP入库</th><th>实际入库</th><th>计划入库</th><th>累计实际</th><th>累计计划</th><th>差异</th><th>日发货</th>';
   h+='</tr></thead><tbody>';
   filterDailyByMonth(p.daily,activeMonth).forEach(r=>{
@@ -103,12 +149,16 @@ function renderDashboard(){
   (p.workshops||[]).filter(function(w){return w.deviation<-1}).forEach(w=>{
     h+=`<div class="alert-item"><span>${w.id}工段 (${w.category})</span><span class="alert-badge red">偏差 ${fmt(w.deviation)}吨</span></div>`;
   });
-  h+=`<div class="alert-item"><span>销售订单</span><span class="alert-badge yellow">完成率 ${pct(s.metrics['销售订单'].rate)}</span></div>`;
   h+='</div>';
   h+='<div class="alert-box"><h4 style="color:var(--warning)">库存预警</h4>';
-  (p.inventory||[]).filter(function(i){return i.stock<10}).slice(0,6).forEach(i=>{
-    h+=`<div class="alert-item"><span>${i.code}</span><span class="alert-badge yellow">仅 ${fmt(i.stock)}吨</span></div>`;
-  });
+  var invAlerts=getDashboardInvAlerts(6);
+  if(invAlerts.length){
+    invAlerts.forEach(function(i){
+      h+='<div class="alert-item"><span>'+escapeHtml(dashboardInvAlertLabel(i))+'</span><span class="alert-badge yellow">仅 '+fmt(i.stock)+'吨</span></div>';
+    });
+  }else{
+    h+='<div class="alert-item" style="color:var(--text-dim)"><span>暂无低于 10 吨的库存预警</span></div>';
+  }
   h+='</div>';
   h+='</div>';
 
@@ -138,7 +188,7 @@ function renderDailyChart(){
       noDataEl.style.cssText='background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-sm);padding:40px;text-align:center;color:var(--text-dim);font-size:13px';
       dailyContainer.parentNode.parentNode.insertBefore(noDataEl,dailyContainer.parentNode);
     }
-    noDataEl.innerHTML='&#x1F4C5; '+activeMonth+'月无日明细数据<br><span style="font-size:11px">日数据仅在生产文件中记录，历史月份不可用</span>';
+    noDataEl.innerHTML='&#x1F4C5; '+activeMonth+'月无日明细数据<br><span style="font-size:11px">日入库取自 CHANLIANG（SAP），发货取自 XIAOSHOU；请确认当日 SAP 导出已更新并重建 data.js</span>';
     noDataEl.style.display='block';
   }else{
     dailyContainer.parentNode.style.display='';
@@ -150,11 +200,12 @@ function renderDailyChart(){
         datasets:[
           { label:'实际入库', data:days.map(d=>d.actualIn), backgroundColor:'#4F6EF7', borderRadius:3 },
           { label:'日发货量', data:days.map(d=>d.ship), backgroundColor:'#3ECF8E', borderRadius:3 },
-          { label:'SAP入库', data:days.map(d=>d.sapIn), backgroundColor:'rgba(168,85,247,0.5)', borderRadius:3 }
+          { label:'SAP入库', data:days.map(d=>d.sapIn), backgroundColor:'#A855F7', borderColor:'#C084FC', borderWidth:1, borderRadius:3 }
         ]
       },
       options:{
         responsive:true,maintainAspectRatio:false,
+        datasets:{bar:{categoryPercentage:0.85,barPercentage:0.9}},
         plugins:{legend:{labels:{color:'#9CA3AF',font:{size:10}}}},
         scales:{
           x:{ticks:{color:'#6B7280',maxTicksLimit:12},grid:{color:'rgba(255,255,255,0.04)'}},

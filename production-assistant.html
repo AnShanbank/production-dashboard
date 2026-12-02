@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
   <!-- 网页标签Logo -->
@@ -9,12 +9,12 @@
 <script>
 (function(){try{var t=localStorage.getItem('theme')||'dark';document.documentElement.setAttribute('data-theme',t);}catch(e){}})();
 </script>
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/hammerjs@2.0.8"></script>
-<script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-zoom@2.2.0/dist/chartjs-plugin-zoom.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/gsap.min.js"></script>
-<link rel="stylesheet" href="css/app.css?v=2026-09-10">
+<script src="vendor/chart.umd.min.js?v=2026-11-04T09-51-13"></script>
+<script src="vendor/hammer.min.js?v=2026-11-04T09-51-13"></script>
+<script src="vendor/chartjs-plugin-zoom.min.js?v=2026-11-04T09-51-13"></script>
+<script src="vendor/xlsx.full.min.js?v=2026-11-04T09-51-13"></script>
+<script src="vendor/gsap.min.js?v=2026-11-04T09-51-13"></script>
+<link rel="stylesheet" href="css/app.css?v=2026-12-02T03-34-18">
 </head>
 <body>
 
@@ -29,18 +29,25 @@
 </div>
 
 <div class="app" id="appContainer" style="display:none">
-<nav class="sidebar">
+<div class="nav-backdrop" id="navBackdrop" onclick="closeMobileNav()" aria-hidden="true"></div>
+<nav class="sidebar" id="appSidebar">
+  <div class="sidebar-mobile-bar">
+    <strong>选择模块</strong>
+    <button type="button" class="btn btn-sm" onclick="closeMobileNav()" aria-label="关闭菜单">关闭</button>
+  </div>
   <div class="sidebar-logo">供应链数据可视化看板<span>染颜料事业部</span></div>
   <div class="nav-section">概览</div>
   <div class="nav-item active" data-view="dashboard"><span class="nav-icon">&#x1F4CA;</span> 本月总览</div>
   <div class="nav-item" data-view="chain"><span class="nav-icon">&#x1F517;</span> 供应链全景</div>
   <div class="nav-section">生产</div>
   <div class="nav-item" data-view="production"><span class="nav-icon">&#x1F3ED;</span> 生产监控</div>
+  <div class="nav-item" data-view="blend"><span class="nav-icon">&#x1F9EA;</span> 拼混进度</div>
   <div class="nav-item" data-view="inventory"><span class="nav-icon">&#x1F4E6;</span> 库存预警</div>
   <div class="nav-item" data-view="stagnant"><span class="nav-icon">&#x23F1;</span> 呆滞品管理</div>
   <div class="nav-item" data-view="qihold"><span class="nav-icon">&#x23F3;</span> 在检释放</div>
   <div class="nav-item" data-view="procurement"><span class="nav-icon">&#x1F6D2;</span> 原料监控</div>
   <div class="nav-item" data-view="shipsample"><span class="nav-icon">&#x26F5;</span> 订单管理</div>
+  <div class="nav-item" data-view="spc"><span class="nav-icon">&#x1F4C8;</span> 过程质量</div>
   <div class="nav-item" data-view="packaging"><span class="nav-icon">&#x1F4CB;</span> 统一包装</div>
   <div class="nav-item" data-view="efficiency"><span class="nav-icon">&#x1F465;</span> 人效分析</div>
   <div class="nav-item" data-view="variance"><span class="nav-icon">&#x26A0;</span> 差异分析</div>
@@ -51,7 +58,14 @@
 
 <div class="main">
 <header class="topbar">
-  <div class="topbar-left">供应链数据可视化看板 <span class="topbar-badge" id="dateBadge">制造一部</span><select id="deptSelect" onchange="switchDept(this.value)" style="background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:4px;padding:2px 6px;font-size:11px;margin-right:8px;display:none"><option value="dept1">制造一部</option><option value="dept2">制造二部</option><option value="all">合计</option></select><select id="monthSelect" onchange="switchMonth(this.value)" style="background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:4px;padding:2px 6px;font-size:11px;margin-right:8px;display:none"><option value="1">1月</option><option value="2">2月</option><option value="3">3月</option><option value="4">4月</option><option value="5">5月</option><option value="6" selected>6月</option><option value="7">7月</option><option value="8">8月</option><option value="9">9月</option><option value="10">10月</option><option value="11">11月</option><option value="12">12月</option></select></div>
+  <div class="topbar-left">
+    <button type="button" class="nav-toggle btn btn-sm" id="navToggle" onclick="toggleMobileNav(event)" aria-label="打开菜单" title="菜单">&#x2630;</button>
+    <span class="topbar-title-text">供应链数据可视化看板</span>
+    <span class="topbar-badge" id="dateBadge" style="display:none" title="组织请在页面内切换">制造一部</span>
+    <select id="deptSelect" onchange="switchDept(this.value)" style="display:none" aria-hidden="true"><option value="dept1">制造一部</option><option value="dept2">制造二部</option><option value="all">合计</option></select>
+    <span id="yearBadge" class="topbar-badge" style="display:none;margin-right:4px" title="当前数据年（只读）"></span>
+    <select id="monthSelect" onchange="switchMonth(this.value)" style="background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:4px;padding:2px 6px;font-size:11px;margin-right:8px;display:none"><option value="1">1月</option><option value="2">2月</option><option value="3">3月</option><option value="4">4月</option><option value="5">5月</option><option value="6" selected>6月</option><option value="7">7月</option><option value="8">8月</option><option value="9">9月</option><option value="10">10月</option><option value="11">11月</option><option value="12">12月</option></select>
+  </div>
   <div class="topbar-right">
     <span style="font-size:11px;color:var(--text-dim)" id="fileStatus">供应链数据已就绪</span>
 	    <span style="font-size:10px;background:#F97316;color:#fff;padding:1px 6px;border-radius:3px;display:none" id="testBadge">测试模式</span>
@@ -117,34 +131,38 @@
 <input type="file" id="fileInp8" accept=".xlsx,.xls" style="display:none" onchange="handleFileInp(8,event)">
 <input type="file" id="fileInp9" accept=".xlsx,.xls" style="display:none" onchange="handleFileInp(9,event)">
 
-<script src="data.js?v=2026-09-10"></script>
-<script src="js/debug.js?v=2026-09-10"></script>
-<script src="js/auth.js?v=2026-09-10"></script>
-<script src="js/theme.js?v=2026-09-10"></script>
-<script src="js/utils-early.js?v=2026-09-10"></script>
-<script src="js/store.js?v=2026-09-10"></script>
-<script src="js/utils.js?v=2026-09-10"></script>
-<script src="js/ship-sample.js?v=2026-09-10"></script>
-<script src="js/drawer.js?v=2026-09-10"></script>
-<script src="js/charts.js?v=2026-09-10"></script>
-<script src="js/view-dashboard.js?v=2026-09-10"></script>
-<script src="js/view-production.js?v=2026-09-10"></script>
-<script src="js/view-inventory.js?v=2026-09-10"></script>
-<script src="js/view-key-intermediates.js?v=2026-09-10"></script>
-<script src="js/view-stagnant.js?v=2026-09-10"></script>
-<script src="js/view-packaging.js?v=2026-09-10"></script>
-<script src="js/view-qihold.js?v=2026-09-10"></script>
-<script src="js/view-procurement.js?v=2026-09-10"></script>
-<script src="js/ship-db-core.js?v=2026-09-10"></script>
-<script src="js/ship-db-timeline.js?v=2026-09-10"></script>
-<script src="js/ship-db-render.js?v=2026-09-10"></script>
-<script src="js/view-orders.js?v=2026-09-10"></script>
-<script src="js/view-other.js?v=2026-09-10"></script>
-<script src="js/import-parse.js?v=2026-09-10"></script>
-<script src="js/export.js?v=2026-09-10"></script>
-  <script src="js/folder-import.js?v=2026-09-10"></script>
-  <script src="js/data-sync.js?v=2026-09-10"></script>
-  <script src="js/auto-refresh.js?v=2026-09-10"></script>
-  <script src="js/app.js?v=2026-09-10"></script>
+<script src="data.js?v=2026-12-02T03-34-18"></script>
+<script src="js/debug.js?v=2026-12-02T03-34-18"></script>
+<script src="js/auth.js?v=2026-12-02T03-34-18"></script>
+<script src="js/theme.js?v=2026-12-02T03-34-18"></script>
+<script src="js/utils-early.js?v=2026-12-02T03-34-18"></script>
+<script src="js/store.js?v=2026-12-02T03-34-18"></script>
+<script src="js/utils.js?v=2026-12-02T03-34-18"></script>
+<script src="js/ship-sample.js?v=2026-12-02T03-34-18"></script>
+<script src="js/drawer.js?v=2026-12-02T03-34-18"></script>
+<script src="js/charts.js?v=2026-12-02T03-34-18"></script>
+<script src="js/view-dashboard.js?v=2026-12-02T03-34-18"></script>
+<script src="js/view-production.js?v=2026-12-02T03-34-18"></script>
+<script src="js/view-blend-progress.js?v=2026-12-02T03-34-18"></script>
+<script src="js/view-inventory.js?v=2026-12-02T03-34-18"></script>
+<script src="js/view-key-intermediates.js?v=2026-12-02T03-34-18"></script>
+<script src="js/view-stagnant.js?v=2026-12-02T03-34-18"></script>
+<script src="js/view-packaging.js?v=2026-12-02T03-34-18"></script>
+<script src="js/view-qihold.js?v=2026-12-02T03-34-18"></script>
+<script src="js/view-procurement.js?v=2026-12-02T03-34-18"></script>
+<script src="js/ship-db-core.js?v=2026-12-02T03-34-18"></script>
+<script src="js/ship-db-timeline.js?v=2026-12-02T03-34-18"></script>
+<script src="js/ship-db-render.js?v=2026-12-02T03-34-18"></script>
+<script src="js/view-orders.js?v=2026-12-02T03-34-18"></script>
+<script src="js/view-spc.js?v=2026-12-02T03-34-18"></script>
+<script src="js/view-other.js?v=2026-12-02T03-34-18"></script>
+<script src="js/import-parse.js?v=2026-12-02T03-34-18"></script>
+<script src="js/export.js?v=2026-12-02T03-34-18"></script>
+  <script src="js/folder-import.js?v=2026-12-02T03-34-18"></script>
+  <script src="js/data-sync.js?v=2026-12-02T03-34-18"></script>
+  <script src="js/auto-refresh.js?v=2026-12-02T03-34-18"></script>
+  <script src="js/view-ai-assistant.js?v=2026-12-02T03-34-18"></script>
+  <script src="js/app.js?v=2026-12-02T03-34-18"></script>
 </body>
 </html>
+
