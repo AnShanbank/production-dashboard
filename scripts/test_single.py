@@ -3,12 +3,14 @@
 SAP 导出测试 — 通过生成 VBS 脚本并调用 cscript 执行
 此方案与手动录制完全兼容，避免 Python COM 调用差异
 """
-import sys, io, os, subprocess, tempfile
+import sys, io, os, subprocess, tempfile, time
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
 
 PROJECT_DIR = r'D:\曹金裕\供应链生产预警系统'
 OUTPUT_DIR = os.path.join(PROJECT_DIR, r'1.数据源\SAP导出')
 os.makedirs(OUTPUT_DIR, exist_ok=True)
+DATE_FROM = os.environ.get('SAP_DATE_FROM') or (time.strftime('%Y') + '.01.01')
+DATE_TO = os.environ.get('SAP_DATE_TO') or time.strftime('%Y.%m.%d')
 
 # ============================================================
 # VBS 模板 — 与 SAP 录制格式完全一致
@@ -66,9 +68,9 @@ def test_zppu008():
     print("ZPPU008 — 拼混单导出测试")
     print("=" * 50)
 
-    body = r'''session.findById("wnd[0]/usr/ctxtS_WERKS-LOW").text = "1010"
-session.findById("wnd[0]/usr/ctxtS_GLTRP-LOW").text = "2026.01.01"
-session.findById("wnd[0]/usr/ctxtS_GLTRP-HIGH").text = "2026.06.15"
+    body = f'''session.findById("wnd[0]/usr/ctxtS_WERKS-LOW").text = "1010"
+session.findById("wnd[0]/usr/ctxtS_GLTRP-LOW").text = "{DATE_FROM}"
+session.findById("wnd[0]/usr/ctxtS_GLTRP-HIGH").text = "{DATE_TO}"
 session.findById("wnd[0]/tbar[1]/btn[8]").press
 
 ' Change layout
@@ -93,8 +95,8 @@ def test_zppr008_chanliang():
     print("ZPPR008 — 产量数据导出测试")
     print("=" * 50)
 
-    body = r'''session.findById("wnd[0]/usr/ctxtS_BUDAT-LOW").text = "2026.01.01"
-session.findById("wnd[0]/usr/ctxtS_BUDAT-HIGH").text = "2026.06.15"
+    body = f'''session.findById("wnd[0]/usr/ctxtS_BUDAT-LOW").text = "{DATE_FROM}"
+session.findById("wnd[0]/usr/ctxtS_BUDAT-HIGH").text = "{DATE_TO}"
 session.findById("wnd[0]/tbar[1]/btn[8]").press
 
 ' Change layout (row 10 = production)
@@ -118,8 +120,8 @@ def test_zppr008_fahuo():
     print("ZPPR008 — 发货数据导出测试")
     print("=" * 50)
 
-    body = r'''session.findById("wnd[0]/usr/ctxtS_BUDAT-LOW").text = "2026.01.01"
-session.findById("wnd[0]/usr/ctxtS_BUDAT-HIGH").text = "2026.06.15"
+    body = f'''session.findById("wnd[0]/usr/ctxtS_BUDAT-LOW").text = "{DATE_FROM}"
+session.findById("wnd[0]/usr/ctxtS_BUDAT-HIGH").text = "{DATE_TO}"
 session.findById("wnd[0]/tbar[1]/btn[8]").press
 '''
 
@@ -137,7 +139,7 @@ def test_zsdr016():
     print("ZSDR016 — 销售发货数据导出测试")
     print("=" * 50)
 
-    body = r'''session.findById("wnd[0]/usr/btn%_S_VKORG_%_APP_%-VALU_PUSH").press
+    body = f'''session.findById("wnd[0]/usr/btn%_S_VKORG_%_APP_%-VALU_PUSH").press
 session.findById("wnd[1]/usr/tabsTAB_STRIP/tabpSIVA/ssubSCREEN_HEADER:SAPLALDB:3010/tblSAPLALDBSINGLE/ctxtRSCSEL_255-SLOW_I[1,1]").text = "1010"
 session.findById("wnd[1]/usr/tabsTAB_STRIP/tabpSIVA/ssubSCREEN_HEADER:SAPLALDB:3010/tblSAPLALDBSINGLE/ctxtRSCSEL_255-SLOW_I[1,2]").text = "1110"
 session.findById("wnd[1]/usr/tabsTAB_STRIP/tabpSIVA/ssubSCREEN_HEADER:SAPLALDB:3010/tblSAPLALDBSINGLE/ctxtRSCSEL_255-SLOW_I[1,3]").text = "1210"
@@ -145,8 +147,8 @@ session.findById("wnd[1]/usr/tabsTAB_STRIP/tabpSIVA/ssubSCREEN_HEADER:SAPLALDB:3
 session.findById("wnd[1]/usr/tabsTAB_STRIP/tabpSIVA/ssubSCREEN_HEADER:SAPLALDB:3010/tblSAPLALDBSINGLE/ctxtRSCSEL_255-SLOW_I[1,5]").text = "5110"
 session.findById("wnd[1]/tbar[0]/btn[8]").press
 
-session.findById("wnd[0]/usr/ctxtS_WADAT-LOW").text = "2026.01.01"
-session.findById("wnd[0]/usr/ctxtS_WADAT-HIGH").text = "2026.06.15"
+session.findById("wnd[0]/usr/ctxtS_WADAT-LOW").text = "{DATE_FROM}"
+session.findById("wnd[0]/usr/ctxtS_WADAT-HIGH").text = "{DATE_TO}"
 session.findById("wnd[0]/tbar[1]/btn[8]").press
 
 ' Change layout

@@ -52,7 +52,8 @@ os.makedirs(OUTPUT_DIR, exist_ok=True)
 os.makedirs(SAP_TEMP, exist_ok=True)
 
 TODAY = time.strftime('%m%d')
-DATE_FROM = '2026.01.01'
+# 默认当年 1/1；可用环境变量 SAP_DATE_FROM=YYYY.MM.DD 覆盖
+DATE_FROM = os.environ.get('SAP_DATE_FROM') or (time.strftime('%Y') + '.01.01')
 DATE_TO = time.strftime('%Y.%m.%d')
 
 
@@ -253,12 +254,55 @@ def change_layout(session, layout_row=None, layout_name=None):
         time.sleep(0.5)
 
 
+def remove_existing_export_file(filename):
+    """导出前删掉 SAP 临时目录里的同名文件，减少「是否替换」弹窗。"""
+    for search_dir in (SAP_TEMP, OUTPUT_DIR):
+        path = os.path.join(search_dir, filename)
+        if os.path.exists(path):
+            try:
+                os.remove(path)
+                print(f'  [INFO] 已删除旧文件: {path}')
+            except OSError as e:
+                print(f'  [WARN] 无法删除旧文件 {path}: {e}')
+
+
+def confirm_overwrite_if_needed(session):
+    """保存后若弹出「文件已存在/是否替换」，点确认（替换）。"""
+    for _ in range(12):
+        time.sleep(0.4)
+        try:
+            session.findById('wnd[2]')
+            # 仍是保存对话框则跳过
+            try:
+                session.findById('wnd[2]/usr/ctxtDY_FILENAME')
+            except Exception:
+                session.findById('wnd[2]/tbar[0]/btn[0]').press()
+                print('  [INFO] 已确认替换现有文件 (wnd[2])')
+                time.sleep(1)
+                return True
+        except Exception:
+            pass
+        for wi in (2, 1):
+            try:
+                wnd = session.findById(f'wnd[{wi}]')
+                title = str(getattr(wnd, 'Text', '') or getattr(wnd, 'text', '') or '')
+                if any(k in title for k in ('已存在', '替换', '覆盖', 'overwrite', 'exist')):
+                    session.findById(f'wnd[{wi}]/tbar[0]/btn[0]').press()
+                    print(f'  [INFO] 已确认替换现有文件 (wnd[{wi}])')
+                    time.sleep(1)
+                    return True
+            except Exception:
+                pass
+    return False
+
+
 def export_alv(session, filename):
     """
     通过 ALV 网格右键菜单导出（匹配所有 SAP 录制文件）
     录制文件流程: setCurrentCell → contextMenu → selectContextMenuItem &XXL
     → 用户手动点安全弹窗"允许" → btn[0](格式确认) → DY_FILENAME → btn[0](保存)
     """
+    remove_existing_export_file(filename)
     # 1. 获取 ALV 网格引用
     grid = session.findById('wnd[0]/usr/cntlGRID1/shellcont/shell')
 
@@ -304,7 +348,9 @@ def export_alv(session, filename):
             f.caretPosition = len(filename)
             time.sleep(0.5)
             session.findById('wnd[1]/tbar[0]/btn[0]').press()
-            time.sleep(3)
+            time.sleep(1)
+            confirm_overwrite_if_needed(session)
+            time.sleep(2)
             print(f'  [INFO] 文件已保存: {filename}')
             return
         except:

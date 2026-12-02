@@ -3,11 +3,28 @@ import sys
 
 from openpyxl import load_workbook
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from daily_sheet_utils import resolve_daily_sheet_name
+
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SAP_DIR = os.path.join(ROOT, "1.数据源", "SAP导出")
 DEPT1_DIR = os.path.join(ROOT, "1.数据源", "制造一部")
 DEPT2_DIR = os.path.join(ROOT, "1.数据源", "制造二部")
+
+
+def _sheet_names(xlsx_path):
+    wb = load_workbook(xlsx_path, read_only=True)
+    names = list(wb.sheetnames or [])
+    wb.close()
+    return names
+
+
+def read_header_by_kind(xlsx_path, kind, max_cols=200):
+    name = resolve_daily_sheet_name(_sheet_names(xlsx_path), kind)
+    if not name:
+        raise KeyError(f"日更页签未找到: {kind} @ {os.path.basename(xlsx_path)}")
+    return read_header(xlsx_path, name, max_cols=max_cols)
 
 
 def find_latest(dir_path, prefix, exclude=None):
@@ -116,12 +133,12 @@ def main():
     xiao_h = read_header(xiao_fp)
     kucun_h = read_header(kucun_fp)
 
-    dept1_chan = read_header(dept1_auto, "2026年产量（日更）")
-    dept1_pin = read_header(dept1_auto, "2026年拼混单（日更）")
-    dept1_xiao = read_header(dept1_auto, "2026年发货情况（日更）")
+    dept1_chan = read_header_by_kind(dept1_auto, "产量")
+    dept1_pin = read_header_by_kind(dept1_auto, "拼混")
+    dept1_xiao = read_header_by_kind(dept1_auto, "发货")
     dept1_kucun = read_header(dept1_auto, "ZPPR013成品、半成品")
 
-    dept2_chan = read_header(dept2_auto, "2026年产量（日更）")
+    dept2_chan = read_header_by_kind(dept2_auto, "产量")
 
     ok = compare("制造一部 / 产量（日更） 前11列", chan_h, dept1_chan, 11) and ok
     ok = compare("制造二部 / 产量（日更） 前11列", chan_h, dept2_chan, 11) and ok

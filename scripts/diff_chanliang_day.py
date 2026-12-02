@@ -5,6 +5,9 @@ from collections import defaultdict
 
 from openpyxl import load_workbook
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from daily_sheet_utils import resolve_daily_sheet_name
+
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEPT1_DIR = os.path.join(ROOT, "1.数据源", "制造一部")
@@ -77,7 +80,13 @@ def main():
     manual_path = sys.argv[2] if len(sys.argv) > 2 else os.path.join(DEPT1_DIR, "生产中心运营看板260621.xlsx")
     sap_path = sys.argv[3] if len(sys.argv) > 3 else os.path.join(SAP_DIR, "CHANLIANG_0623.XLSX")
 
-    manual_rows = [r for r in _load_rows(manual_path, "2026年产量（日更）") if _to_date(r[1]) == target]
+    _wb = load_workbook(manual_path, read_only=True)
+    _yield = resolve_daily_sheet_name(_wb.sheetnames, "产量")
+    _wb.close()
+    if not _yield:
+        print(f"[FAIL] 未找到产量日更页签: {manual_path}")
+        return 1
+    manual_rows = [r for r in _load_rows(manual_path, _yield) if _to_date(r[1]) == target]
     sap_rows = [r for r in _load_rows(sap_path, None) if _to_date(r[1]) == target]
 
     manual_keys = {_key(r) for r in manual_rows}

@@ -2,6 +2,9 @@ import os
 import sys
 import win32com.client
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from daily_sheet_utils import resolve_daily_sheet_name
+
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEPT1_DIR = os.path.join(ROOT, "1.数据源", "制造一部")
@@ -111,23 +114,21 @@ def check_workbook(xlsx_path, name):
             except Exception:
                 return None
 
-        s = ws("2026年产量（日更）")
-        if s is not None:
+        names = [wb.Sheets(i).Name for i in range(1, wb.Sheets.Count + 1)]
+        for kind, start_col, end_col in (
+            ("产量", 12, 19),
+            ("拼混", 27, 28),
+            ("发货", 10, 14),
+        ):
+            sn = resolve_daily_sheet_name(names, kind)
+            if not sn:
+                continue
+            s = ws(sn)
+            if s is None:
+                continue
             last = _find_last_row(s, 1)
-            issues += _check_formula_block(s, "2026年产量（日更）", 2, last, 12, 19)
-            issues += _check_formula_pattern(s, "2026年产量（日更）", 2, last, 12, 19)
-
-        s = ws("2026年拼混单（日更）")
-        if s is not None:
-            last = _find_last_row(s, 1)
-            issues += _check_formula_block(s, "2026年拼混单（日更）", 2, last, 27, 28)
-            issues += _check_formula_pattern(s, "2026年拼混单（日更）", 2, last, 27, 28)
-
-        s = ws("2026年发货情况（日更）")
-        if s is not None:
-            last = _find_last_row(s, 1)
-            issues += _check_formula_block(s, "2026年发货情况（日更）", 2, last, 10, 14)
-            issues += _check_formula_pattern(s, "2026年发货情况（日更）", 2, last, 10, 14)
+            issues += _check_formula_block(s, sn, 2, last, start_col, end_col)
+            issues += _check_formula_pattern(s, sn, 2, last, start_col, end_col)
 
         wb.Close(SaveChanges=False)
 

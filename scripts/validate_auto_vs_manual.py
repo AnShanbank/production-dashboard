@@ -6,9 +6,22 @@ from datetime import datetime, date
 from openpyxl import load_workbook
 from openpyxl.utils.datetime import from_excel
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from daily_sheet_utils import resolve_daily_sheet_name
+
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEPT1_DIR = os.path.join(ROOT, "1.数据源", "制造一部")
+
+
+def _resolve_kind(xlsx_path, kind):
+    wb = load_workbook(xlsx_path, read_only=True)
+    names = list(wb.sheetnames or [])
+    wb.close()
+    name = resolve_daily_sheet_name(names, kind)
+    if not name:
+        raise KeyError(f"日更页签未找到: {kind} @ {os.path.basename(xlsx_path)}")
+    return name
 
 
 def _to_date_key(v):
@@ -138,24 +151,24 @@ def main():
 
     ok = True
 
-    chan_manual = _read_sheet_rows(manual_path, "2026年产量（日更）")
-    chan_auto = _read_sheet_rows(auto_path, "2026年产量（日更）")
+    chan_manual = _read_sheet_rows(manual_path, _resolve_kind(manual_path, "产量"))
+    chan_auto = _read_sheet_rows(auto_path, _resolve_kind(auto_path, "产量"))
     ok = _compare_series(
         "产量（日更）按过账日期汇总：以录入项单位表示的数量",
         _sum_by_date(chan_manual, "凭证中的过账日期", "以录入项单位表示的数量"),
         _sum_by_date(chan_auto, "凭证中的过账日期", "以录入项单位表示的数量"),
     ) and ok
 
-    xiao_manual = _read_sheet_rows(manual_path, "2026年发货情况（日更）")
-    xiao_auto = _read_sheet_rows(auto_path, "2026年发货情况（日更）")
+    xiao_manual = _read_sheet_rows(manual_path, _resolve_kind(manual_path, "发货"))
+    xiao_auto = _read_sheet_rows(auto_path, _resolve_kind(auto_path, "发货"))
     ok = _compare_series(
         "发货（日更）按过账日期汇总：交货数量",
         _sum_by_date(xiao_manual, "实际发货过账日期", "交货数量"),
         _sum_by_date(xiao_auto, "实际发货过账日期", "交货数量"),
     ) and ok
 
-    pin_manual = _read_sheet_rows(manual_path, "2026年拼混单（日更）")
-    pin_auto = _read_sheet_rows(auto_path, "2026年拼混单（日更）")
+    pin_manual = _read_sheet_rows(manual_path, _resolve_kind(manual_path, "拼混"))
+    pin_auto = _read_sheet_rows(auto_path, _resolve_kind(auto_path, "拼混"))
     ok = _compare_series(
         "拼混单（日更）按完成日期汇总：总计划量",
         _sum_by_date(pin_manual, "基本完成日期", "总计划量"),

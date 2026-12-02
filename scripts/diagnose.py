@@ -17,7 +17,7 @@ time.sleep(2)
 
 # Fill params
 session.findById("wnd[0]/usr/ctxtS_WERKS-LOW").text = "1010"
-session.findById("wnd[0]/usr/ctxtS_GLTRP-LOW").text = "2026.01.01"
+session.findById("wnd[0]/usr/ctxtS_GLTRP-LOW").text = (__import__("time").strftime("%Y") + ".01.01")
 session.findById("wnd[0]/usr/ctxtS_GLTRP-HIGH").text = "2026.06.15"
 session.findById("wnd[0]/tbar[1]/btn[8]").press()
 time.sleep(3)
